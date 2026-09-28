@@ -45,6 +45,7 @@ from typing import List, Tuple
 import IMP
 import IMP.atom
 import IMP.core
+import IMP.isd
 import IMP.pmi.dof
 import IMP.pmi.macros
 import IMP.pmi.restraints.crosslinking
@@ -90,8 +91,14 @@ def _data_folder(data_dir: str = None) -> str:
     return os.path.join(data_dir or DATA_DIR, "data")
 
 
-def _build(data_dir: str = None, shuffle: bool = True, topology: str = "topology.txt"):
+def _build(data_dir: str = None, shuffle: bool = True, topology: str = "topology.txt",
+           fixed_psi: float = None):
     """Build representation, DOFs and every restraint, following modeling.py.
+
+    fixed_psi : None (Arthur's setup: psi sampled) or a value to hold psi at,
+        unsampled -- a departure from his protocol, for testing whether the
+        psi -> 0.5 plateau is what leaves the between-domain crosslinks
+        unsatisfied (see README).
 
     Returns (built, restraint objects by role, output_objects).
     """
@@ -130,9 +137,19 @@ def _build(data_dir: str = None, shuffle: bool = True, topology: str = "topology
     crosslink = IMP.pmi.restraints.crosslinking.CrossLinkingMassSpectrometryRestraint(
         root_hier=root_hier, database=database, length=25.0, slope=0.01, resolution=10.0,
         label=crosslinks.PRIDE_ID, linker=ihm.cross_linkers.sda, weight=1.0)
+    # As in modeling.py. Note that PMI creates the nuisances inside the
+    # constructor, so these two calls do not change anything by then --
+    # psi and sigma are sampled either way (PMI's default).
     crosslink.set_psi_is_sampled(True)
     crosslink.set_sigma_is_sampled(True)
     crosslink.add_to_model()
+    if fixed_psi is not None:
+        # Hence fixing psi must un-flag the nuisance itself (for BlackJAX,
+        # nuisances.discover) and PMI's record of it (so no IMP mover is made).
+        for name, (psi_particle, step, _) in list(crosslink.psi_dictionary.items()):
+            IMP.isd.Scale(psi_particle).set_scale(fixed_psi)
+            IMP.isd.Nuisance(psi_particle).set_nuisance_is_optimized(False)
+            crosslink.psi_dictionary[name] = (psi_particle, step, False)
     dof.get_nuisances_from_restraint(crosslink)
 
     # PMI topology Molecules, keyed (name, copy index) like the other systems.
@@ -148,7 +165,7 @@ def _build(data_dir: str = None, shuffle: bool = True, topology: str = "topology
 
 
 def build_system(copy_number: int = 1, data_dir: str = None, shuffle: bool = True,
-                 distance_csv=None, topology: str = "topology.txt"):
+                 distance_csv=None, topology: str = "topology.txt", fixed_psi: float = None):
     """The system with ONE scoring function over every restraint in the model.
 
     That function is IMP.pmi.tools.get_restraint_set(model) -- exactly what
@@ -158,7 +175,7 @@ def build_system(copy_number: int = 1, data_dir: str = None, shuffle: bool = Tru
     Returns (built, score_function, output_objects).
     """
     _check_harness_args(copy_number, distance_csv)
-    built, _, output_objects = _build(data_dir, shuffle, topology)
+    built, _, output_objects = _build(data_dir, shuffle, topology, fixed_psi)
     score_function = IMP.core.RestraintsScoringFunction(
         [IMP.pmi.tools.get_restraint_set(built.model)])
     score_function.evaluate(False)
@@ -166,7 +183,7 @@ def build_system(copy_number: int = 1, data_dir: str = None, shuffle: bool = Tru
 
 
 def build_split(copy_number: int = 1, data_dir: str = None, shuffle: bool = True,
-                distance_csv=None, topology: str = "topology.txt"):
+                distance_csv=None, topology: str = "topology.txt", fixed_psi: float = None):
     """The same system with its restraints split for tempered SMC.
 
     Likelihood (tempered): the crosslink *data* term only (-sum log p_i over
@@ -184,7 +201,7 @@ def build_split(copy_number: int = 1, data_dir: str = None, shuffle: bool = True
     Returns (built, likelihood_sf, prior_sf, output_objects).
     """
     _check_harness_args(copy_number, distance_csv)
-    built, roles, output_objects = _build(data_dir, shuffle, topology)
+    built, roles, output_objects = _build(data_dir, shuffle, topology, fixed_psi)
     crosslink = roles["crosslink"]
     data_set = crosslink.get_restraint()  # the "_Data" set: LogWrapper over the crosslinks
     prior_sets = ([r.get_restraint() for r in roles["connectivity"]]

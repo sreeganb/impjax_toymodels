@@ -62,9 +62,14 @@ def build(args, split: bool):
     """Build the system from args.seed (fixing the shuffled start)."""
     IMP.random_number_generator.seed(args.seed)
     if split:
-        built, likelihood_sf, prior_sf, output_objects = pdh_system.build_split(data_dir=args.data_dir)
-        return built, likelihood_sf, priors.restraint_prior(prior_sf), output_objects
-    built, score_function, output_objects = pdh_system.build_system(data_dir=args.data_dir)
+        built, likelihood_sf, prior_sf, output_objects = pdh_system.build_split(data_dir=args.data_dir, fixed_psi=args.fixed_psi)
+        # The box only makes p0 proper: at lambda = 0 nothing ties E2 to the
+        # fixed E3, so its position would be unbounded. It is not sampled from
+        # (that would scatter the linker beads); the start is the built model,
+        # relaxed on p0 for --prior-mcmc-steps.
+        box = priors.without_sampler(priors.bounding_box(half_width=args.box_half_width))
+        return built, likelihood_sf, priors.composite(priors.restraint_prior(prior_sf), box), output_objects
+    built, score_function, output_objects = pdh_system.build_system(data_dir=args.data_dir, fixed_psi=args.fixed_psi)
     return built, score_function, None, output_objects
 
 
@@ -143,6 +148,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=1, help="starting-structure seed (as run_imp_rex.py)")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--data-dir", default=None, help="override Arthur's data folder")
+    parser.add_argument("--fixed-psi", type=float, default=None,
+                        help="hold psi at this value instead of sampling it (not Arthur's setup)")
     # Proposal: every group moves at once (a joint proposal), unlike IMP's
     # SerialMover, which moves one mover per step -- hence smaller steps than
     # IMP's max_rb_trans=4 / max_rb_rot=0.3.
@@ -162,7 +169,10 @@ def main(argv=None) -> int:
     parser.add_argument("--n-temperature-steps", type=int, default=50)
     parser.add_argument("--n-mcmc-steps", type=int, default=50)
     parser.add_argument("--target-ess", type=float, default=0.5)
-    parser.add_argument("--prior-mcmc-steps", type=int, default=2000)
+    parser.add_argument("--prior-mcmc-steps", type=int, default=4000,
+                        help="RMH steps relaxing the initial population on p0 (all particles at once)")
+    parser.add_argument("--box-half-width", type=float, default=150.0,
+                        help="SMC prior's bounding box (A), centred on the built E2")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
