@@ -130,6 +130,15 @@ class RestraintPriorTests(unittest.TestCase):
         # restraint_prior has no sampler; the box's is picked up instead.
         self.assertIsNotNone(combined.sample)
 
+    def test_without_sampler_keeps_density_but_drops_sampler(self):
+        restraint = priors.restraint_prior(self.prior_sf)
+        box = priors.bounding_box(half_width=25.0, center=(0.0, 0.0, 0.0))
+        combined = priors.composite(restraint, priors.without_sampler(box))(self.context)
+        theta = self.context.initial_theta
+        expected = float(priors.composite(restraint, box)(self.context).log_prob(theta))
+        np.testing.assert_allclose(float(combined.log_prob(theta)), expected, rtol=1e-6)
+        self.assertIsNone(combined.sample)
+
     def test_wrapper_splits_prior_and_likelihood_without_double_counting(self):
         context = wrapper_impjax.build_log_prob(
             self.built, self.likelihood_sf, prior=priors.restraint_prior(self.prior_sf)

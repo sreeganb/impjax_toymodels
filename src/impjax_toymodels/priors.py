@@ -311,6 +311,24 @@ def from_log_prob(log_prob: LogProbFn, name: str = "custom") -> PriorFactory:
     return factory
 
 
+def without_sampler(factory: PriorFactory) -> PriorFactory:
+    """The same density, but never used to draw an initial population.
+
+    `composite` initializes SMC from the first component that can be sampled.
+    A bounding box added only to make p0 proper (bounding a subunit that is
+    otherwise free to drift away at lambda = 0) should not also scatter every
+    flexible bead uniformly through the box as the starting population; wrap
+    it in this, and initialization falls back to the built model (optionally
+    relaxed on p0 -- wrapper_impjax.run_smc_sampling's prior_mcmc_steps).
+    """
+
+    def wrapped(context: PriorContext) -> Prior:
+        built = factory(context)
+        return Prior(name=built.name, log_prob=built.log_prob, sample=None)
+
+    return wrapped
+
+
 def resolve(prior, context: PriorContext) -> Prior:
     """Normalize the wrapper's `prior=` argument into a `Prior`.
 
