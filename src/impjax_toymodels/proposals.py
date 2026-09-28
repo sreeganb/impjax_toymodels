@@ -14,8 +14,12 @@ construction:
                        SO(3) (see doc/design.tex Proposition 1).
   - translation_step: ordinary additive isotropic Gaussian; symmetric
                        trivially.
+  - nuisances.step:   additive Gaussian on Bayesian nuisance parameters, one
+                       step size per nuisance; symmetric trivially (bounds are
+                       enforced by the target, see nuisances.py).
   - build_composite:  masks out whichever of {rotation, rigid translation,
-                       bead translation} the chosen sampling mode excludes,
+                       bead translation, nuisances} the chosen sampling mode
+                       excludes,
                        replacing them with an identity step (also trivially
                        symmetric), matching the five user-selectable modes
                        required by planning.md.
@@ -26,6 +30,7 @@ from typing import Callable
 import jax
 import jax.numpy as jnp
 
+from . import nuisances
 from .dof_layout import ModeMask, SystemLayout, mode_mask
 
 ProposalFn = Callable[[jax.Array, dict], dict]
@@ -83,19 +88,32 @@ def build_composite(
     sigma_translation: float,
     sigma_bead: float,
     mode: str = "all",
+    nuisance_step_scale: float = 1.0,
 ) -> ProposalFn:
     """Assemble the single proposal function the wrapper hands to BlackJAX.
 
-    `mode` selects which of the five planning.md sampling modes is active
-    (see dof_layout.mode_mask); disabled groups are left unchanged, which is
+    `mode` selects which of the planning.md sampling modes is active (see
+    dof_layout.mode_mask); disabled groups are left unchanged, which is
     itself a symmetric (identity) sub-proposal.
+
+    Nuisances move with their own per-parameter step sizes
+    (layout.nuisances.step_sizes, copied from IMP's NormalMovers when the
+    setup script made them), multiplied by `nuisance_step_scale`.
+
+    The returned theta has exactly the input's keys: BlackJAX requires the
+    proposal to preserve the position pytree's structure.
     """
     mask: ModeMask = mode_mask(mode)
     has_rigid = layout.n_rigid_bodies > 0
     has_beads = layout.n_beads > 0
+    has_nuisances = layout.n_nuisances > 0
+    nuisance_steps = nuisance_step_scale * jnp.asarray(layout.nuisances.step_sizes)
 
     def proposal(key: jax.Array, theta: dict) -> dict:
+        # Split three ways exactly as before nuisances existed, so runs of
+        # nuisance-free systems keep their old random streams per seed.
         key_rot, key_trans, key_bead = jax.random.split(key, 3)
+        key_nuis = jax.random.fold_in(key, 3)
 
         new_q = theta["quaternions"]
         if mask.rotate_rigid and has_rigid:
@@ -109,6 +127,10 @@ def build_composite(
         if mask.translate_beads and has_beads:
             new_x = translation_step(key_bead, theta["bead_coords"], sigma_bead)
 
-        return {"quaternions": new_q, "translations": new_t, "bead_coords": new_x}
+        proposed = dict(theta)
+        proposed.update(quaternions=new_q, translations=new_t, bead_coords=new_x)
+        if mask.move_nuisances and has_nuisances and "nuisances" in theta:
+            proposed["nuisances"] = nuisances.step(key_nuis, theta["nuisances"], nuisance_steps)
+        return proposed
 
     return proposal

@@ -165,3 +165,59 @@ def build_rigid_only_system():
     score_function = IMP.core.RestraintsScoringFunction([excluded_volume.get_restraint()])
     score_function.evaluate(False)  # materialize IMP's JAX export
     return built, score_function
+
+
+def add_crosslink_nuisances(built, pairs=((0, -1), (4, -3), (9, -2))):
+    """Add a PMI-style Bayesian crosslink restraint, with sampled sigma/psi, to `built`.
+
+    Mirrors what IMP.pmi's CrossLinkingMassSpectrometryRestraint builds,
+    without needing a crosslink database: one sigma and one psi Scale
+    nuisance, both flagged optimized (PMI's `set_*_is_sampled(True)`), a
+    LogWrapper over CrossLinkMSRestraints between the given leaf pairs, a
+    UniformPrior on each nuisance, and a Jeffreys prior on psi. The
+    nuisance bounds are PMI's own (sigma in [1e-7, 1000], psi in
+    [1e-7, 0.4999999]).
+
+    Returns (restraints, sigma_particle, psi_particle); the caller decides
+    which scoring function the restraints go into.
+    """
+    import IMP.isd
+
+    model = built.model
+    sigma = IMP.isd.Scale.setup_particle(IMP.Particle(model, "sigma"), 2.0)
+    psi = IMP.isd.Scale.setup_particle(IMP.Particle(model, "psi"), 0.25)
+    for particle, (lower, upper) in ((sigma, (1e-7, 1000.0)), (psi, (1e-7, 0.4999999))):
+        nuisance = IMP.isd.Nuisance(particle)
+        nuisance.set_lower(lower)
+        nuisance.set_upper(upper)
+        nuisance.set_nuisance_is_optimized(True)
+
+    leaves = IMP.atom.get_leaves(built.root_hier)
+    crosslinks = []
+    for i, j in pairs:
+        xl = IMP.isd.CrossLinkMSRestraint(model, 25.0, 0.01)
+        xl.add_contribution((leaves[i], leaves[j]), (sigma, sigma), psi)
+        crosslinks.append(xl)
+    restraints = [
+        IMP.isd.LogWrapper(crosslinks, 1.0),
+        IMP.isd.UniformPrior(model, sigma, 1e9, 100.0, 0.01),
+        IMP.isd.UniformPrior(model, psi, 1e9, 0.49, 0.01),
+        IMP.isd.JeffreysRestraint(model, psi),
+    ]
+    return restraints, sigma, psi
+
+
+def build_crosslink_toy_system(shuffle_translation: float = 20.0):
+    """The toy system (one rigid body + beads) with connectivity and a Bayesian
+    crosslink restraint over sampled sigma/psi nuisances, all in one scoring
+    function, shuffled so the crosslinks are not trivially satisfied.
+
+    Returns (built, score_function, sigma_particle, psi_particle).
+    """
+    built, connectivity_sf = build_toy_system()
+    IMP.pmi.tools.shuffle_configuration(built.root_hier, max_translation=shuffle_translation)
+    restraints, sigma, psi = add_crosslink_nuisances(built)
+    score_function = IMP.core.RestraintsScoringFunction(
+        list(connectivity_sf.get_restraints()) + restraints)
+    score_function.evaluate(False)
+    return built, score_function, sigma, psi

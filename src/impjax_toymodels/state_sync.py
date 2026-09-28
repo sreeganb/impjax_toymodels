@@ -7,6 +7,13 @@ Three operations, matching doc/design.tex Sections 3-4:
   make_expansion_fn(layout, ...)  reduced state theta -> full per-particle xyz
                                    (the map Phi; JIT-traceable, used inside the
                                    wrapper's log-density function)
+  capture_model / make_jax_model_fn
+                                  the same, for the *whole* JAX model dict a
+                                   score function reads: "xyz", "r" and any
+                                   extra per-particle arrays its restraints
+                                   declared (e.g. "nuisance" for ISD
+                                   restraints), with theta written into both
+                                   "xyz" and "nuisance"
   apply(theta, layout, built)     reduced state theta -> write back into IMP
 
 `ji.get_jax_model()["xyz"]` is a live view aliased to IMP's internal particle
@@ -25,6 +32,7 @@ import IMP
 import IMP.algebra
 import IMP.core
 
+from . import nuisances
 from .dof_layout import SystemLayout
 
 
@@ -42,7 +50,12 @@ def extract(built_system, layout: SystemLayout) -> dict:
     for m, particle in enumerate(layout.bead_particles):
         beads[m] = IMP.core.XYZ(particle).get_coordinates()
 
-    return {"quaternions": quats, "translations": trans, "bead_coords": beads}
+    return {
+        "quaternions": quats,
+        "translations": trans,
+        "bead_coords": beads,
+        "nuisances": nuisances.extract(layout.nuisances),
+    }
 
 
 def capture_template(jax_interface) -> Tuple[np.ndarray, np.ndarray]:
@@ -89,6 +102,45 @@ def make_expansion_fn(layout: SystemLayout, template_xyz: np.ndarray) -> Callabl
     return expand
 
 
+def capture_model(jax_interface) -> dict:
+    """Snapshot *every* array of `ji.get_jax_model()` as ordinary numpy copies.
+
+    `capture_template` keeps only "xyz" and "r"; a score function whose
+    restraints use other per-particle attributes (IMP.isd restraints read
+    "nuisance") needs those arrays too, or `score_func` raises KeyError. The
+    keys present are exactly the ones the score function's restraints
+    declared, so capturing all of them is always sufficient.
+    """
+    return {key: np.array(value) for key, value in jax_interface.get_jax_model().items()}
+
+
+def make_jax_model_fn(layout: SystemLayout, template_model: dict) -> Callable[[dict], dict]:
+    """Build theta -> the full JAX model dict a score function consumes.
+
+    "xyz" comes from the expansion map Phi (make_expansion_fn); sampled
+    nuisance values are written into the "nuisance" array at their particle
+    indexes (clamped into their bounds -- see nuisances.clip_to_support, an
+    out-of-bounds state is rejected by the support term regardless); every
+    other array is the frozen template. JIT-traceable.
+    """
+    expand = make_expansion_fn(layout, template_model["xyz"])
+    frozen = {key: jnp.asarray(value) for key, value in template_model.items() if key != "xyz"}
+    # A score function over, say, connectivity only reads no nuisances even
+    # when the system samples some; then there is nothing to write.
+    has_nuisance_array = nuisances.JAX_MODEL_KEY in frozen
+    nuisance_indexes = jnp.asarray(layout.nuisances.particle_indexes)
+
+    def jax_model(theta: dict) -> dict:
+        model = dict(frozen)
+        model["xyz"] = expand(theta)
+        if layout.n_nuisances and has_nuisance_array:
+            values = nuisances.clip_to_support(theta["nuisances"], layout.nuisances)
+            model[nuisances.JAX_MODEL_KEY] = frozen[nuisances.JAX_MODEL_KEY].at[nuisance_indexes].set(values)
+        return model
+
+    return jax_model
+
+
 def apply(theta: dict, layout: SystemLayout, built_system) -> None:
     """Write a reduced state back into the live IMP model.
 
@@ -110,3 +162,6 @@ def apply(theta: dict, layout: SystemLayout, built_system) -> None:
     beads = np.asarray(theta["bead_coords"])
     for m, particle in enumerate(layout.bead_particles):
         IMP.core.XYZ(particle).set_coordinates(IMP.algebra.Vector3D(*beads[m].tolist()))
+
+    if layout.n_nuisances and "nuisances" in theta:
+        nuisances.apply(theta["nuisances"], layout.nuisances)

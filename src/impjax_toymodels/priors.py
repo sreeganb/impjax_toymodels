@@ -64,6 +64,11 @@ class PriorContext:
     score_function : the *likelihood* scoring function, kept only so
         `restraint_prior` can check the prior's restraints are not also
         scored as likelihood.
+    model_fn_for : `jax_interface -> (theta -> JAX model dict)`; builds the
+        full model dict (xyz, r, and any extra arrays such as "nuisance")
+        that a given IMP JAX export reads (state_sync.make_jax_model_fn).
+        Needed by restraint priors over Bayesian nuisances, e.g. PMI's
+        Jeffreys prior on a crosslink psi. None falls back to {"xyz", "r"}.
     """
 
     layout: SystemLayout
@@ -71,6 +76,7 @@ class PriorContext:
     radii: jnp.ndarray
     initial_theta: dict
     score_function: object
+    model_fn_for: Optional[Callable[[object], Callable[[dict], dict]]] = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +162,9 @@ def bounding_box(
         else:
             box_center = jnp.asarray(center, dtype=jnp.float32)
 
+        initial_nuisances = jnp.asarray(
+            context.initial_theta.get("nuisances", np.zeros(layout.n_nuisances)))
+
         def _wall_penalty(coords: jnp.ndarray) -> jnp.ndarray:
             """Harmonic cost for however far each coordinate lies outside the box."""
             overshoot = jnp.maximum(jnp.abs(coords - box_center) - half_width, 0.0)
@@ -176,6 +185,7 @@ def bounding_box(
                 + jax.random.uniform(
                     key_b, (layout.n_beads, 3), minval=-half_width, maxval=half_width
                 ),
+                "nuisances": initial_nuisances,
             }
 
         return Prior(name=f"bounding_box(half_width={half_width})", log_prob=log_prob, sample=sample)
@@ -237,9 +247,14 @@ def restraint_prior(prior_score_function, name: Optional[str] = None) -> PriorFa
 
         jax_interface = prior_score_function._get_jax()
         radii = context.radii
+        if context.model_fn_for is not None:
+            jax_model = context.model_fn_for(jax_interface)
+        else:
+            def jax_model(theta: dict) -> dict:
+                return {"xyz": context.expand(theta), "r": radii}
 
         def log_prob(theta: dict) -> jnp.ndarray:
-            return -jax_interface.score_func({"xyz": context.expand(theta), "r": radii})
+            return -jax_interface.score_func(jax_model(theta))
 
         return Prior(
             name=name or f"restraints({','.join(sorted(prior_names))})",

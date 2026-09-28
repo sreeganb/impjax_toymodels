@@ -23,7 +23,9 @@ from . import (
     custom_rmh,
     dof_layout,
     gpu_io,
+    imp_jax_compat,
     logging_config,
+    nuisances,
     priors,
     proposals,
     score_verification,
@@ -76,11 +78,22 @@ def build_log_prob(built_system, score_function, prior=None) -> WrapperContext:
     `log_prior_fn` (untempered), and `log_prob_fn` (their sum, the full
     posterior, which is what plain RMH samples).
     """
+    # IMP's own JAX export mis-scores or lacks the ISD restraints every PMI
+    # crosslink restraint uses (LogWrapper, UniformPrior, JeffreysRestraint);
+    # patch them before anything is exported. A no-op once IMP ships its own.
+    imp_jax_compat.install()
+
     layout = dof_layout.build(built_system)
     jax_interface = score_function._get_jax()
-    template_xyz, r = state_sync.capture_template(jax_interface)
-    expand = state_sync.make_expansion_fn(layout, template_xyz)
-    r = jnp.asarray(r)
+    template_model = state_sync.capture_model(jax_interface)
+    jax_model = state_sync.make_jax_model_fn(layout, template_model)
+    expand = state_sync.make_expansion_fn(layout, template_model["xyz"])
+    r = jnp.asarray(template_model["r"])
+
+    def model_fn_for(other_interface):
+        """The JAX-model builder for another export over the same IMP model
+        (a restraint prior's), which may read different extra arrays."""
+        return state_sync.make_jax_model_fn(layout, state_sync.capture_model(other_interface))
 
     initial_theta = jax.tree_util.tree_map(
         jnp.asarray, state_sync.extract(built_system, layout)
@@ -93,24 +106,30 @@ def build_log_prob(built_system, score_function, prior=None) -> WrapperContext:
             radii=r,
             initial_theta=initial_theta,
             score_function=score_function,
+            model_fn_for=model_fn_for,
         ),
     )
+    # The nuisances' IMP bounds are their support, part of the model rather
+    # than a modelling choice, so they hold whatever prior the user picked.
+    nuisance_support = nuisances.support_log_prob(layout.nuisances)
 
     def log_likelihood_fn(theta: dict) -> jnp.ndarray:
         """The bare IMP-derived term, -score(theta), with no prior mixed in --
         this is what SMC's tempering formula (log_prior + lambda * log_likelihood)
         needs; run_sampling's plain RMH only ever uses log_prob_fn below."""
-        xyz = expand(theta)
-        return -jax_interface.score_func({"xyz": xyz, "r": r})
+        return -jax_interface.score_func(jax_model(theta))
+
+    def log_prior_fn(theta: dict) -> jnp.ndarray:
+        return resolved_prior.log_prob(theta) + nuisance_support(theta["nuisances"])
 
     def log_prob_fn(theta: dict) -> jnp.ndarray:
-        return log_likelihood_fn(theta) + resolved_prior.log_prob(theta)
+        return log_likelihood_fn(theta) + log_prior_fn(theta)
 
     return WrapperContext(
         layout=layout,
         log_prob_fn=log_prob_fn,
         log_likelihood_fn=log_likelihood_fn,
-        log_prior_fn=resolved_prior.log_prob,
+        log_prior_fn=log_prior_fn,
         initial_theta=initial_theta,
         prior=resolved_prior,
     )
@@ -125,6 +144,7 @@ def run_sampling(
     sigma_rotation: float = 0.05,
     sigma_translation: float = 1.0,
     sigma_bead: float = 1.0,
+    nuisance_step_scale: float = 1.0,
     prior=None,
     burnin: int = 0,
     thin: int = 1,
@@ -147,9 +167,12 @@ def run_sampling(
 
     Parameters
     ----------
-    mode : one of the five planning.md sampling modes (see
-        dof_layout.SAMPLING_MODES): "rotation", "translation", "rigid",
-        "beads", or "all".
+    mode : one of the sampling modes in dof_layout.SAMPLING_MODES:
+        "rotation", "translation", "rigid", "beads" (the structural modes
+        planning.md requires; nuisances held fixed), "nuisances" (only the
+        Bayesian nuisance parameters), or "all".
+    nuisance_step_scale : multiplies every nuisance's own proposal step
+        (taken from IMP's NormalMover for it, see nuisances.py).
     prior : the prior p0(theta); see build_log_prob and priors.py. RMH
         samples the full posterior, so the prior simply adds to the target
         here (unlike SMC, where it also defines the lambda = 0 distribution).
@@ -208,7 +231,8 @@ def run_sampling(
         context.layout.flat_size,
     )
     proposal_fn = proposals.build_composite(
-        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
+        nuisance_step_scale=nuisance_step_scale,
     )
 
     score_writer = None
@@ -276,6 +300,7 @@ def run_smc_sampling(
     sigma_rotation: float = 0.05,
     sigma_translation: float = 1.0,
     sigma_bead: float = 1.0,
+    nuisance_step_scale: float = 1.0,
     prior=None,
     sync_back: bool = True,
     verbose: bool = True,
@@ -362,7 +387,8 @@ def run_smc_sampling(
     context = build_log_prob(built_system, score_function, prior=prior)
     run_logger.info("prior: %s", context.prior.name)
     proposal_fn = proposals.build_composite(
-        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
+        nuisance_step_scale=nuisance_step_scale,
     )
 
     init_key, run_key = jax.random.split(rng_key)

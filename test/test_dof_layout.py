@@ -44,7 +44,13 @@ class DofLayoutTests(unittest.TestCase):
     def test_mode_mask_covers_all_named_modes(self):
         for mode in dof_layout.SAMPLING_MODES:
             mask = dof_layout.mode_mask(mode)
-            self.assertTrue(mask.rotate_rigid or mask.translate_rigid or mask.translate_beads)
+            self.assertTrue(mask.rotate_rigid or mask.translate_rigid or mask.translate_beads
+                            or mask.move_nuisances)
+        # Only "nuisances" and "all" move nuisances; the structural modes hold them.
+        self.assertTrue(dof_layout.mode_mask("nuisances").move_nuisances)
+        self.assertTrue(dof_layout.mode_mask("all").move_nuisances)
+        for mode in ("rotation", "translation", "rigid", "beads"):
+            self.assertFalse(dof_layout.mode_mask(mode).move_nuisances)
         with self.assertRaises(ValueError):
             dof_layout.mode_mask("not-a-mode")
 
