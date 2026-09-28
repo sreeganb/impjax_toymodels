@@ -26,6 +26,7 @@ from . import (
     imp_jax_compat,
     logging_config,
     nuisances,
+    pmi_stat_io,
     priors,
     proposals,
     score_verification,
@@ -156,6 +157,8 @@ def run_sampling(
     debug: bool = False,
     debug_every: int = 50,
     score_comparison_path: Optional[str] = None,
+    output_objects=None,
+    pmi_stat_path: Optional[str] = None,
 ) -> Tuple[List[dict], np.ndarray, float]:
     """Run RMH sampling over a BuiltSystem's rigid bodies/beads -- the full
     pipeline: build the log-posterior and proposal, run BlackJAX, and
@@ -200,10 +203,16 @@ def run_sampling(
     score_comparison_path : CSV path for the debug score comparison;
         required if `debug` is set and neither this nor `log_path` is given
         (defaults to `log_path` with a "_score_comparison.csv" suffix).
+    output_objects, pmi_stat_path : if both are given (with `rmf_path`),
+        also write a PMI v2 stat file -- the file IMP.pmi's ReplicaExchange
+        writes, readable by PMI_analysis unchanged (pmi_stat_io.py). The
+        output objects are the system's PMI restraints, as handed to
+        ReplicaExchange(output_objects=...).
 
     Returns
     -------
-    positions : list of {"quaternions", "translations", "bead_coords"} dicts,
+    positions : list of {"quaternions", "translations", "bead_coords",
+        "nuisances"} dicts,
         one per saved (post-burnin, thinned) step.
     log_probs : np.ndarray of log-posterior values at the saved samples.
     acceptance_rate : float
@@ -270,8 +279,12 @@ def run_sampling(
 
     if rmf_path is not None:
         resolved_stat_path = stat_path or f"{os.path.splitext(rmf_path)[0]}_stats.csv"
-        with gpu_io.TrajectoryWriter(rmf_path, resolved_stat_path, built_system.root_hier) as writer:
-            gpu_io.write_block(writer, positions, log_probs, context.layout, built_system)
+        pmi_stat = _open_pmi_stat(pmi_stat_path, output_objects, built_system, rmf_path)
+        saved_steps = [burnin + k * thin for k in range(len(positions))]
+        with gpu_io.TrajectoryWriter(rmf_path, resolved_stat_path, built_system.root_hier,
+                                     pmi_stat=pmi_stat) as writer:
+            gpu_io.write_block(writer, positions, log_probs, context.layout, built_system,
+                               steps=saved_steps)
     elif sync_back and positions:
         state_sync.apply(positions[-1], context.layout, built_system)
 
@@ -311,6 +324,9 @@ def run_smc_sampling(
     debug: bool = False,
     debug_every: int = 1,
     score_comparison_path: Optional[str] = None,
+    output_objects=None,
+    pmi_stat_path: Optional[str] = None,
+    population_pmi_stat_path: Optional[str] = None,
 ) -> Tuple[List[dict], List[float], np.ndarray]:
     """Run SMC over a BuiltSystem -- the SMC counterpart to run_sampling, same
     end-to-end contract (build, sample, optionally write RMF3/stat/log/debug
@@ -355,6 +371,12 @@ def run_smc_sampling(
         sample from the posterior, and the pool a "best-scoring models"
         analysis should draw from. `rmf_path` alone only holds the anneal's
         best particle per step, which is a progress trace, not a sample.
+
+    output_objects, pmi_stat_path, population_pmi_stat_path : PMI v2 stat
+        files (pmi_stat_io.py) for the anneal trace (`rmf_path`, one line per
+        temperature step, with its lambda as BlackJAX_Lambda) and for the
+        final population (`population_rmf_path`) -- the latter is the file to
+        hand PMI_analysis, since the population is SMC's posterior sample.
 
     Other parameters mirror run_sampling's (mode, sigmas, sync_back,
     rmf_path/stat_path/log_path, debug/score_comparison_path).
@@ -448,13 +470,19 @@ def run_smc_sampling(
 
     if rmf_path is not None:
         resolved_stat_path = stat_path or f"{os.path.splitext(rmf_path)[0]}_stats.csv"
-        with gpu_io.TrajectoryWriter(rmf_path, resolved_stat_path, built_system.root_hier) as writer:
-            gpu_io.write_block(writer, best_thetas, best_scores, context.layout, built_system)
+        pmi_stat = _open_pmi_stat(pmi_stat_path, output_objects, built_system, rmf_path,
+                                  extra_fields=("BlackJAX_Lambda",))
+        with gpu_io.TrajectoryWriter(rmf_path, resolved_stat_path, built_system.root_hier,
+                                     pmi_stat=pmi_stat) as writer:
+            gpu_io.write_block(writer, best_thetas, best_scores, context.layout, built_system,
+                               extras=[{"BlackJAX_Lambda": float(lam)} for lam in lambdas])
     elif sync_back and best_thetas:
         state_sync.apply(best_thetas[-1], context.layout, built_system)
 
     if population_rmf_path is not None:
-        write_population(population_rmf_path, state.particles, context, built_system)
+        write_population(population_rmf_path, state.particles, context, built_system,
+                         pmi_stat=_open_pmi_stat(population_pmi_stat_path, output_objects,
+                                                 built_system, population_rmf_path))
 
     run_logger.info(
         "run_smc_sampling finished: variant=%s, %d temperature steps, best log-post=%.2f%s",
@@ -467,7 +495,18 @@ def run_smc_sampling(
     return best_thetas, best_scores, lambdas
 
 
-def write_population(rmf_path: str, particles, context: WrapperContext, built_system) -> None:
+def _open_pmi_stat(pmi_stat_path, output_objects, built_system, rmf_path, extra_fields=()):
+    """A PmiStatWriter when both a path and the PMI output objects are given, else None."""
+    if pmi_stat_path is None:
+        return None
+    if output_objects is None:
+        raise ValueError("a PMI stat file needs the system's PMI output_objects")
+    return pmi_stat_io.PmiStatWriter(pmi_stat_path, output_objects, built_system.model,
+                                     rmf_label=rmf_path, extra_fields=extra_fields)
+
+
+def write_population(rmf_path: str, particles, context: WrapperContext, built_system,
+                     pmi_stat=None) -> None:
     """Write every particle of a (final) SMC population as one RMF3 frame each.
 
     The whole population is scored in one batched device call and pulled to
@@ -481,5 +520,6 @@ def write_population(rmf_path: str, particles, context: WrapperContext, built_sy
     thetas = [smc_particles.select_particle(host_particles, index)
               for index in range(smc_particles.particle_count(host_particles))]
     stat_path = f"{os.path.splitext(rmf_path)[0]}_stats.csv"
-    with gpu_io.TrajectoryWriter(rmf_path, stat_path, built_system.root_hier) as writer:
+    with gpu_io.TrajectoryWriter(rmf_path, stat_path, built_system.root_hier,
+                                 pmi_stat=pmi_stat) as writer:
         gpu_io.write_block(writer, thetas, scores, context.layout, built_system)

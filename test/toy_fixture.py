@@ -178,6 +178,10 @@ def add_crosslink_nuisances(built, pairs=((0, -1), (4, -3), (9, -2))):
     nuisance bounds are PMI's own (sigma in [1e-7, 1000], psi in
     [1e-7, 0.4999999]).
 
+    The restraints are also registered with the model, as PMI's
+    `add_to_model` does, so IMP.pmi.tools.get_restraint_set(model) -- what
+    ReplicaExchange and the stat files' Total_Score score -- includes them.
+
     Returns (restraints, sigma_particle, psi_particle); the caller decides
     which scoring function the restraints go into.
     """
@@ -204,6 +208,8 @@ def add_crosslink_nuisances(built, pairs=((0, -1), (4, -3), (9, -2))):
         IMP.isd.UniformPrior(model, psi, 1e9, 0.49, 0.01),
         IMP.isd.JeffreysRestraint(model, psi),
     ]
+    for restraint in restraints:
+        IMP.pmi.tools.add_restraint_to_model(model, restraint)
     return restraints, sigma, psi
 
 
