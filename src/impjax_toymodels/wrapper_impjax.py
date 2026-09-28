@@ -29,6 +29,7 @@ from . import (
     pmi_stat_io,
     priors,
     proposals,
+    rmh_chains,
     score_verification,
     smc_adaptive_tempered,
     smc_fixed_schedule,
@@ -327,6 +328,7 @@ def run_smc_sampling(
     output_objects=None,
     pmi_stat_path: Optional[str] = None,
     population_pmi_stat_path: Optional[str] = None,
+    prior_mcmc_steps: int = 0,
 ) -> Tuple[List[dict], List[float], np.ndarray]:
     """Run SMC over a BuiltSystem -- the SMC counterpart to run_sampling, same
     end-to-end contract (build, sample, optionally write RMF3/stat/log/debug
@@ -417,6 +419,16 @@ def run_smc_sampling(
     initial_particles = smc_particles.initialize_particles(
         init_key, n_particles, context.initial_theta, context.prior, proposal_fn
     )
+    if prior_mcmc_steps > 0:
+        # fold_in (not a third split) keeps the other keys, hence old runs, unchanged.
+        relaxed = rmh_chains.run_chains(
+            jax.random.fold_in(rng_key, 7), context.log_prior_fn, initial_particles, proposal_fn,
+            n_steps=prior_mcmc_steps, thin=prior_mcmc_steps, block_size=prior_mcmc_steps,
+            verbose=False)
+        initial_particles = relaxed.final_positions
+        run_logger.info("Relaxed the initial population on the prior: %d RMH steps, "
+                        "acceptance %.1f%%", prior_mcmc_steps,
+                        100 * float(relaxed.acceptance_rate.mean()))
 
     # Every variant takes the same four densities/populations; only the
     # schedule-control arguments differ. `log_likelihood_fn` is the bare
@@ -493,6 +505,85 @@ def run_smc_sampling(
     )
 
     return best_thetas, best_scores, lambdas
+
+
+def run_rmh_chains(
+    built_system,
+    score_function,
+    rng_key: jax.Array,
+    n_chains: int = 16,
+    n_steps: int = 10000,
+    thin: int = 10,
+    block_size: int = 1000,
+    mode: str = "all",
+    sigma_rotation: float = 0.05,
+    sigma_translation: float = 1.0,
+    sigma_bead: float = 1.0,
+    nuisance_step_scale: float = 1.0,
+    prior=None,
+    chain_output_dir: Optional[str] = None,
+    output_objects=None,
+    log_path: Optional[str] = None,
+    verbose: bool = True,
+) -> rmh_chains.ChainsResult:
+    """Run `n_chains` independent RMH chains on device -- the GPU-shaped RMH.
+
+    Same target and proposal as run_sampling, but every chain advances in one
+    batched, scanned XLA program with a single host transfer per
+    `block_size` steps (rmh_chains.py), instead of one Python iteration and
+    one transfer per step. On a GPU this is the difference between a device
+    that idles and one that is saturated; on a CPU it still removes the
+    per-step Python overhead.
+
+    Chains start from the model as built, each nudged once by the proposal
+    so they are distinct (or from the prior, if it can be sampled -- see
+    smc_particles.initialize_particles).
+
+    chain_output_dir : if given, a format string with a `{chain}` field; each
+        chain's thinned samples are written to `<dir>/rmfs/0.rmf3` with a CSV
+        beside it, and -- when `output_objects` are given -- a PMI
+        `<dir>/stat.0.out`. With "out/run_{chain}/output" this is exactly the
+        layout of independent ReplicaExchange runs, so PMI_analysis and
+        sampcon treat each chain as one independent run.
+
+    Returns the rmh_chains.ChainsResult (samples, log-probs, acceptance).
+    """
+    run_logger = logging_config.configure_logging(log_path=log_path)
+    run_logger.info("run_rmh_chains starting: n_chains=%d n_steps=%d thin=%d block_size=%d "
+                    "mode=%s device=%s", n_chains, n_steps, thin, block_size, mode,
+                    jax.devices()[0].platform)
+    context = build_log_prob(built_system, score_function, prior=prior)
+    proposal_fn = proposals.build_composite(
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
+        nuisance_step_scale=nuisance_step_scale)
+    init_key, run_key = jax.random.split(rng_key)
+    starts = smc_particles.initialize_particles(
+        init_key, n_chains, context.initial_theta, context.prior, proposal_fn)
+    result = rmh_chains.run_chains(run_key, context.log_prob_fn, starts, proposal_fn,
+                                   n_steps=n_steps, thin=thin, block_size=block_size,
+                                   verbose=verbose)
+    if chain_output_dir is not None:
+        for chain in range(n_chains):
+            write_chain(chain_output_dir.format(chain=chain), result, chain, context,
+                        built_system, output_objects)
+    run_logger.info("run_rmh_chains finished: mean acceptance %.1f%%, best log-post %.2f",
+                    100 * float(result.acceptance_rate.mean()), float(result.log_probs.max()))
+    return result
+
+
+def write_chain(directory: str, result: rmh_chains.ChainsResult, chain: int,
+                context: WrapperContext, built_system, output_objects=None) -> None:
+    """Write one chain of a run_rmh_chains result in ReplicaExchange's layout."""
+    os.makedirs(os.path.join(directory, "rmfs"), exist_ok=True)
+    rmf_path = os.path.join(directory, "rmfs", "0.rmf3")
+    thetas = [jax.tree_util.tree_map(lambda leaf: leaf[i, chain], result.samples)
+              for i in range(result.log_probs.shape[0])]
+    pmi_stat = (_open_pmi_stat(os.path.join(directory, "stat.0.out"), output_objects,
+                               built_system, rmf_path) if output_objects is not None else None)
+    with gpu_io.TrajectoryWriter(rmf_path, os.path.join(directory, "stats.csv"),
+                                 built_system.root_hier, pmi_stat=pmi_stat) as writer:
+        gpu_io.write_block(writer, thetas, result.log_probs[:, chain], context.layout,
+                           built_system, steps=result.saved_steps)
 
 
 def _open_pmi_stat(pmi_stat_path, output_objects, built_system, rmf_path, extra_fields=()):
