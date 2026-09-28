@@ -225,3 +225,6 @@ __marimo__/
 
 # mzIdentML PDH example run output (examples/mzIdentML_tutorial_blackjax)
 examples/mzIdentML_tutorial_blackjax/out/
+
+# Crosslink bookkeeping IMP.pmi CrossLinkingMassSpectrometryRestraint writes to the cwd
+*.xl.db
