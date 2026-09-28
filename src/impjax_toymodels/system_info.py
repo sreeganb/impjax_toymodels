@@ -11,13 +11,18 @@ import IMP.pmi.topology
 
 @dataclass
 class BuiltSystem:
-    def __init__(self, model, system, state, root_hier, dof, molecules):
+    def __init__(self, model, system, state, root_hier, dof, molecules, fixed_rigid_bodies=()):
         self.model = model
         self.system = system
         self.state = state
         self.root_hier = root_hier
         self.dof = dof
         self.molecules = molecules
+        # Rigid bodies held fixed during sampling -- the IMP.core.RigidBody
+        # objects `dof.disable_movers` returns (e.g. a subunit whose position
+        # defines the frame). They are left out of the sampled state, so their
+        # members stay at the frozen template coordinates in the JAX model.
+        self.fixed_rigid_bodies = tuple(fixed_rigid_bodies)
    
     @property
     def molecule_names(self):
@@ -32,9 +37,10 @@ class BuiltSystem:
         Split all leaves into (ordered rigid bodies, flexible/non-rigid beads).
 
         First-appearance order is preserved so indices stay stable across
-        calls -- the JAX adapter relies on this.
+        calls -- the JAX adapter relies on this. Rigid bodies listed in
+        `fixed_rigid_bodies` are skipped: they are not sampled.
         """
-        seen = set()
+        seen = {int(rb.get_particle_index()) for rb in self.fixed_rigid_bodies}
         rigid_bodies = []
         beads = []
         for particle in IMP.atom.get_leaves(self.root_hier):
@@ -46,8 +52,8 @@ class BuiltSystem:
                 beads.append(particle)
             else:
                 beads.append(particle)
-            if rb is not None and rb not in seen:
-                seen.add(rb)
+            if rb is not None and int(rb.get_particle_index()) not in seen:
+                seen.add(int(rb.get_particle_index()))
                 rigid_bodies.append(rb)
         return rigid_bodies, beads
 
