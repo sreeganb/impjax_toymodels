@@ -222,3 +222,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# mzIdentML PDH example run output (examples/mzIdentML_tutorial_blackjax)
+examples/mzIdentML_tutorial_blackjax/out/
