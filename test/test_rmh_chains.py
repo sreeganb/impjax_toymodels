@@ -61,6 +61,11 @@ class KnownTargetTests(unittest.TestCase):
         self.assertGreater(len({tuple(np.round(row, 6)) for row in first_moves}), self.n_chains // 2)
         self.assertTrue(np.all((self.result.acceptance_rate > 0.2) & (self.result.acceptance_rate < 0.9)))
 
+    def test_block_times_are_recorded(self):
+        # 4000 steps in blocks of 1000: one wall time per block, all positive.
+        self.assertEqual(self.result.block_seconds.shape, (4,))
+        self.assertTrue(np.all(self.result.block_seconds > 0))
+
     def test_uneven_last_block_is_run(self):
         result = rmh_chains.run_chains(
             jax.random.PRNGKey(1), gaussian_log_prob, {"x": jnp.zeros((4, 2))},

@@ -49,6 +49,9 @@ class ChainsResult:
     final_positions : pytree with leaves (n_chains, ...) -- last state of each
         chain (on device), for continuing a run.
     acceptance_rate : (n_chains,) fraction of accepted proposals per chain.
+    block_seconds : wall time of each block, device sync included. The first
+        block also pays XLA compilation (and so does a shorter last block);
+        steady-state throughput is n_chains * block_size / block_seconds[1:].
     """
 
     samples: dict
@@ -56,6 +59,7 @@ class ChainsResult:
     saved_steps: np.ndarray
     final_positions: dict
     acceptance_rate: np.ndarray
+    block_seconds: np.ndarray
 
 
 def _block_runner(kernel, n_block_steps: int, thin: int):
@@ -123,6 +127,7 @@ def run_chains(
     samples: List = []
     log_probs: List[np.ndarray] = []
     accepted_total = np.zeros(n_chains, dtype=np.int64)
+    block_seconds: List[float] = []
     timer = start_timing()
     done = 0
     block_keys = jax.random.split(rng_key, max(1, -(-n_steps // block_size)))
@@ -132,11 +137,13 @@ def run_chains(
             break
         if this_block not in runners:  # the last block may be shorter: one extra compile
             runners[this_block] = _block_runner(kernel, this_block, thin)
+        block_start = start_timing()
         states, positions, logdensities, accepted = runners[this_block](block_key, states)
-        # The one device->host transfer of this block.
+        # The one device->host transfer of this block (np.asarray waits for it).
         samples.append(jax.tree_util.tree_map(np.asarray, positions))
         log_probs.append(np.asarray(logdensities))
         accepted_total += np.asarray(accepted)
+        block_seconds.append(elapsed_timing(block_start).wall_time)
         done += this_block
         if verbose:
             logger.info("rmh_chains: %d/%d steps x %d chains | best log-prob %.2f | accept %.1f%%",
@@ -154,4 +161,5 @@ def run_chains(
         saved_steps=np.arange(thin, done + 1, thin) - 1,
         final_positions=states.position,
         acceptance_rate=acceptance,
+        block_seconds=np.asarray(block_seconds),
     )
