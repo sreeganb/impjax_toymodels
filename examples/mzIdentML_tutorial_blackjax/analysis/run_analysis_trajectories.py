@@ -34,6 +34,9 @@ def main(argv=None) -> int:
     parser.add_argument("--pmi-analysis", default=os.path.expanduser("~/git/PMI_analysis/pyext/src"),
                         help="PMI_analysis's pyext/src directory")
     parser.add_argument("--nproc", type=int, default=10, help="Arthur's value")
+    parser.add_argument("--cluster-on", nargs="+", default=["EV_sum", "XLs_sum"],
+                        help="score terms HDBSCAN clusters on (Arthur's: EV_sum XLs_sum; the "
+                             "jax_notebook variant has no excluded volume, so use XLs_sum)")
     parser.add_argument("--no-clustering", action="store_true",
                         help="stop after the score/crosslink/psi statistics (HDBSCAN needs "
                              "enough good-scoring models to find a cluster)")
@@ -66,7 +69,7 @@ def main(argv=None) -> int:
     AT.get_psi_stats()
 
     if not args.no_clustering:
-        AT.hdbscan_clustering(["EV_sum", "XLs_sum"])
+        AT.hdbscan_clustering(args.cluster_on)
         AT.summarize_XLs_info()
     return 0
 

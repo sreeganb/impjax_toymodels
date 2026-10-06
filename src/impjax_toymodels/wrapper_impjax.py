@@ -29,6 +29,7 @@ from . import (
     pmi_stat_io,
     priors,
     proposals,
+    proposals_random_scan,
     rmh_chains,
     score_verification,
     smc_adaptive_tempered,
@@ -40,8 +41,27 @@ from . import (
 
 logger = logging.getLogger(__name__)
 
+# Proposal schemes selectable through every entry point's proposal_scheme=...:
+#   "joint"        proposals.build_composite -- every DOF moves each step
+#   "random_scan"  proposals_random_scan.build_random_scan -- one rigid body,
+#                  bead or nuisance per step, IMP-style (allows IMP-sized steps)
+PROPOSAL_SCHEMES = ("joint", "random_scan")
+
 # The three SMC variants selectable through run_smc_sampling(variant=...).
 SMC_VARIANTS = ("fixed", "tempered", "adaptive")
+
+
+def build_proposal(layout, sigma_rotation, sigma_translation, sigma_bead, mode="all",
+                   nuisance_step_scale=1.0, proposal_scheme="joint"):
+    """The symmetric proposal for `proposal_scheme` (see PROPOSAL_SCHEMES)."""
+    if proposal_scheme == "joint":
+        builder = proposals.build_composite
+    elif proposal_scheme == "random_scan":
+        builder = proposals_random_scan.build_random_scan
+    else:
+        raise ValueError(f"Unknown proposal_scheme {proposal_scheme!r}; choose from {PROPOSAL_SCHEMES}")
+    return builder(layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
+                   nuisance_step_scale=nuisance_step_scale)
 
 
 @dataclass
@@ -147,6 +167,7 @@ def run_sampling(
     sigma_translation: float = 1.0,
     sigma_bead: float = 1.0,
     nuisance_step_scale: float = 1.0,
+    proposal_scheme: str = "joint",
     prior=None,
     burnin: int = 0,
     thin: int = 1,
@@ -177,6 +198,10 @@ def run_sampling(
         Bayesian nuisance parameters), or "all".
     nuisance_step_scale : multiplies every nuisance's own proposal step
         (taken from IMP's NormalMover for it, see nuisances.py).
+    proposal_scheme : "joint" (every DOF moves each step; the default) or
+        "random_scan" (one rigid body, bead or nuisance per step, as IMP's
+        SerialMover does -- see proposals_random_scan.py). Sigmas are per
+        move, so random_scan can use IMP-sized steps.
     prior : the prior p0(theta); see build_log_prob and priors.py. RMH
         samples the full posterior, so the prior simply adds to the target
         here (unlike SMC, where it also defines the lambda = 0 distribution).
@@ -240,10 +265,9 @@ def run_sampling(
         context.layout.n_beads,
         context.layout.flat_size,
     )
-    proposal_fn = proposals.build_composite(
-        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
-        nuisance_step_scale=nuisance_step_scale,
-    )
+    proposal_fn = build_proposal(
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode,
+        nuisance_step_scale, proposal_scheme)
 
     score_writer = None
     step_callback = None
@@ -315,6 +339,7 @@ def run_smc_sampling(
     sigma_translation: float = 1.0,
     sigma_bead: float = 1.0,
     nuisance_step_scale: float = 1.0,
+    proposal_scheme: str = "joint",
     prior=None,
     sync_back: bool = True,
     verbose: bool = True,
@@ -410,10 +435,9 @@ def run_smc_sampling(
 
     context = build_log_prob(built_system, score_function, prior=prior)
     run_logger.info("prior: %s", context.prior.name)
-    proposal_fn = proposals.build_composite(
-        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
-        nuisance_step_scale=nuisance_step_scale,
-    )
+    proposal_fn = build_proposal(
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode,
+        nuisance_step_scale, proposal_scheme)
 
     init_key, run_key = jax.random.split(rng_key)
     initial_particles = smc_particles.initialize_particles(
@@ -520,6 +544,7 @@ def run_rmh_chains(
     sigma_translation: float = 1.0,
     sigma_bead: float = 1.0,
     nuisance_step_scale: float = 1.0,
+    proposal_scheme: str = "joint",
     prior=None,
     chain_output_dir: Optional[str] = None,
     output_objects=None,
@@ -553,9 +578,9 @@ def run_rmh_chains(
                     "mode=%s device=%s", n_chains, n_steps, thin, block_size, mode,
                     jax.devices()[0].platform)
     context = build_log_prob(built_system, score_function, prior=prior)
-    proposal_fn = proposals.build_composite(
-        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode=mode,
-        nuisance_step_scale=nuisance_step_scale)
+    proposal_fn = build_proposal(
+        context.layout, sigma_rotation, sigma_translation, sigma_bead, mode,
+        nuisance_step_scale, proposal_scheme)
     init_key, run_key = jax.random.split(rng_key)
     starts = smc_particles.initialize_particles(
         init_key, n_chains, context.initial_theta, context.prior, proposal_fn)

@@ -82,7 +82,8 @@ def run_dir(args, sampler: str, run_id: int) -> str:
 def proposal_kwargs(args) -> dict:
     return dict(mode=args.mode, sigma_rotation=args.sigma_rotation,
                 sigma_translation=args.sigma_translation, sigma_bead=args.sigma_bead,
-                nuisance_step_scale=args.nuisance_step_scale)
+                nuisance_step_scale=args.nuisance_step_scale,
+                proposal_scheme=args.proposal_scheme)
 
 
 def run_rmh(args) -> dict:
@@ -158,6 +159,9 @@ def main(argv=None) -> int:
     # SerialMover, which moves one mover per step -- hence smaller steps than
     # IMP's max_rb_trans=4 / max_rb_rot=0.3.
     parser.add_argument("--mode", default="all")
+    parser.add_argument("--proposal-scheme", choices=("joint", "random_scan"), default="joint",
+                        help="joint: every DOF per step; random_scan: one rigid body, bead or "
+                             "nuisance per step, IMP-style (use IMP-sized sigmas with it)")
     parser.add_argument("--sigma-rotation", type=float, default=0.02)
     parser.add_argument("--sigma-translation", type=float, default=0.3)
     parser.add_argument("--sigma-bead", type=float, default=0.3)
