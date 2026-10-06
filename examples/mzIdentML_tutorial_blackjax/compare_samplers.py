@@ -42,13 +42,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 #: Fixed order -> fixed colour: a sampler keeps its hue in every figure
-#: (reference categorical palette, slots 1-5, in order).
-SAMPLERS = ("imp_rex", "rmh", "rmh_chains", "smc_tempered", "smc_adaptive")
+#: (reference categorical palette, slots 1-6, in order).
+SAMPLERS = ("imp_rex", "rmh", "rmh_chains", "smc_tempered", "smc_adaptive", "imp_rex_jax")
 LABELS = {"imp_rex": "IMP replica exchange (C++)", "rmh": "BlackJAX RMH, 1 chain (Python loop)",
           "rmh_chains": "BlackJAX RMH, on-device chains", "smc_tempered": "BlackJAX tempered SMC",
-          "smc_adaptive": "BlackJAX adaptive SMC"}
+          "smc_adaptive": "BlackJAX adaptive SMC",
+          "imp_rex_jax": "IMP replica exchange (IMP's JAX MC)"}
 COLORS = {"imp_rex": "#2a78d6", "rmh": "#eb6834", "rmh_chains": "#1baf7a",
-          "smc_tempered": "#eda100", "smc_adaptive": "#e87ba4"}
+          "smc_tempered": "#eda100", "smc_adaptive": "#e87ba4", "imp_rex_jax": "#008300"}
 TEXT, MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"
 SDA_CUTOFF = 25.0
 
