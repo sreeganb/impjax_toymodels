@@ -62,92 +62,106 @@ examples model the same data.
 
 ## Running
 
-```bash
-# everything, serially (about 20 minutes on a laptop CPU with the defaults)
-PYTHONPATH=<dir with hdbscan+sklearn> ./run_comparison.sh out/cpu "1 2 3"
-python compare_samplers.py out/cpu
+Everything below used the new IMP (develop-bf4cc9f52d) from its build tree:
+`source ~/git/imp/build/setup_environment.sh` first.
 
-# the GPU comparison, on the CUDA machine
-JAX_PLATFORMS=cuda ./run_comparison.sh out/gpu "1 2 3"
-JAX_PLATFORMS=cuda python benchmark_gpu.py --output out/bench
-JAX_PLATFORMS=cpu  python benchmark_gpu.py --output out/bench
+```bash
+# both systems, every sampler, 3 seeds, serially (~30 min each on a laptop CPU)
+VARIANT=jax_notebook ./run_comparison.sh out/notebook "1 2 3"
+VARIANT=tutorial     ./run_comparison.sh out/tutorial "1 2 3"
+python compare_samplers.py out/notebook          # table + figures
+python score_parity.py --variant tutorial --output out/parity
+python benchmark_gpu.py --variant jax_notebook --output out/bench && python plot_gpu_benchmark.py out/bench
+
+# the same on the CUDA machine (many chains, write only a few)
+JAX_PLATFORMS=cuda VARIANT=jax_notebook CHAINS=1024 WRITE_CHAINS=16 PARTICLES=1024 \
+    ./run_comparison.sh out/gpu_notebook "1 2 3"
+JAX_PLATFORMS=cuda python benchmark_gpu.py --variant jax_notebook --output out/bench \
+    --batch-sizes 1 16 256 1024 4096 8192 --chains 1 16 128 1024 2048 4096
 ```
 
-PMI_analysis (Arthur's analysis) needs `hdbscan` and `scikit-learn`, which the
-`imp` conda env does not have.
+PMI_analysis (Arthur's analysis) needs `hdbscan`, `scikit-learn` and
+**pandas < 3** (pandas 3 hands hdbscan read-only arrays and it crashes).
 
-## Things this example found
+## Findings
 
-1. **IMP's JAX export mis-scores every PMI crosslink restraint.** PMI wraps the
-   crosslinks in `IMP.isd.LogWrapper`, which has no JAX export of its own and
-   inherits `RestraintSet`'s: it returns the *sum of crosslink probabilities*
-   instead of `-sum log p` (18.8 vs 142.6 on this system). Sampling it would push
-   crosslinks apart. `IMP.isd.UniformPrior` and `JeffreysRestraint` (PMI's psi and
-   sigma priors) have no JAX export at all. `impjax_toymodels.imp_jax_compat`
-   supplies correct ones (the wrapper installs them); with it the whole restraint
-   set matches IMP's CPU score term by term, apart from the known constant
-   intra-rigid-body excluded-volume offset (550.3 here), which cancels in every
-   Metropolis ratio and SMC weight. This should be fixed upstream in IMP.isd.
-2. **IMP's own JAX Monte Carlo cannot sample this system** (`run_imp_rex.py
-   --use-jax`): `IMP.isd.NuisanceScoreState`, created for every ISD nuisance, has
-   no JAX implementation. The BlackJAX path is unaffected -- it handles nuisance
-   bounds as the target's support and rigid bodies through its own expansion map.
-3. **psi and sigma are now sampled** by the BlackJAX samplers, as in Arthur's
-   run (`impjax_toymodels.nuisances`).
-4. **PMI's `set_psi_is_sampled` / `set_sigma_is_sampled` are no-ops when called
-   after the restraint is constructed** (as modeling.py does): the nuisances
-   already exist, sampled. Harmless for Arthur (he wants them sampled), but it
-   means fixing psi needs `pdh_system.build_system(fixed_psi=...)`, which
-   un-flags the nuisance itself.
+1. **JAX equals IMP's C++ score.** Over 200 random states with psi/sigma varied,
+   relative difference <= 2.4e-7 (float32), per restraint group
+   (`score_parity.py`). The only difference is a constant 550.33 on the tutorial
+   system: IMP's JAX excluded volume also counts pairs inside one rigid body,
+   which cancels in every Metropolis ratio and SMC weight. On equilibrated
+   BlackJAX frames the gap is 550.327 +/- 0.000 (tutorial) and 0.000 (notebook).
+2. **IMP gaps found on the May IMP are fixed upstream** (LogWrapper's JAX export
+   summed probabilities; UniformPrior, JeffreysRestraint, NuisanceScoreState had
+   none). `imp_jax_compat` still patches older IMPs and steps aside on new ones.
+3. **With `use_jax=True`, PMI's stat-file Total_Score is the JAX score**, so it
+   includes the 550 excluded-volume offset (IMP's JAX REX on the tutorial system
+   reports ~630 where C++ reports ~80). Worth raising with Ben: PMI_analysis would
+   compare such runs on a different scale.
+4. **PMI's `set_psi_is_sampled` / `set_sigma_is_sampled` are no-ops after the
+   restraint is constructed** (the nuisances already exist, sampled).
 5. **The psi -> 0.5 basin.** A crosslink's probability is
-   `psi (1 - p_d) + (1 - psi) p_d`; as psi approaches 0.5 it approaches 0.5 for
-   *any* distance, so the data stop constraining the structure, and that basin
-   has far more configurational volume than the "data explained" one.
-   Within-domain crosslinks (fixed AlphaFold distances) are mostly satisfied
-   (catalytic 7/8, E3 13/19 -- E3 is a homodimer, so the rest are plausibly
-   inter-subunit); the between-domain ones, which sampling decides, mostly are
-   not. Holding psi at 0.05 (the dataset is 2 % PPI-FDR) raises crosslink
-   satisfaction from 0.33 to 0.45 with the same sampler and seed.
+   `psi (1 - p_d) + (1 - psi) p_d`; as psi -> 0.5 it tends to 0.5 for any
+   distance, the data stop constraining the structure, and that basin has far
+   more configurational volume than the "data explained" one.
+6. **The proposal decides whether a sampler leaves that basin.** A joint
+   proposal (every one of the 56 parameters per step, steps shrunk to keep
+   acceptance) never does. A random-scan proposal (one rigid body, bead or
+   nuisance per step, IMP-sized steps; `proposal_scheme="random_scan"`, still
+   plain `blackjax.rmh`) does on the notebook system -- see below.
 
-## Results (laptop CPU, Apple silicon, JAX 0.10.1 on CPU, 3 seeds)
+## Results (laptop CPU, Apple silicon, IMP develop-bf4cc9f52d, JAX 0.11.2)
 
-`./run_comparison.sh out/cpu "1 2 3"`, then `python compare_samplers.py out/cpu`.
-Scores are IMP CPU `Total_Score` (lower is better); "kept" = second half of
-each chain, or the whole SMC population.
+### Arthur's notebook system (crosslinks + psi/sigma only), 3 seeds
 
-| sampler | wall s / seed | best score | median kept | psi | sigma (A) | XLs satisfied |
+| sampler | wall s / seed | best | median kept | psi | sigma (A) | XLs satisfied |
 |---|---|---|---|---|---|---|
-| IMP REX, Arthur's protocol, 5000 frames, 1 replica | 72-76 | **50-56** | 69-79 | 0.28-0.39 | 9.7-11.5 | **0.42-0.50** |
-| BlackJAX RMH, 1 chain, 20000 steps (Python loop) | 25 | 84 | 89 | 0.47 | 2.5 | 0.35 |
-| BlackJAX RMH, 16 on-device chains x 20000 steps | 29-32 | 78-80 | 86-88 | 0.47 | 3.7-4.5 | 0.34-0.35 |
-| BlackJAX tempered SMC, 128 particles, 30 steps | 63-68 | 81-83 | 86-88 | 0.47 | 1.8-4.1 | 0.33-0.34 |
-| BlackJAX adaptive SMC, 128 particles | 75-87 | 81-85 | 86-88 | 0.47 | 2.1-2.8 | 0.32-0.34 |
+| IMP REX, C++ (5000 frames) | 23-25 | 15.6-24.9 | 34.5-38.1 | 0.041-0.042 | 10.9 | 0.745-0.749 |
+| IMP REX, IMP's JAX MC (1000 frames) | 28-36 | 16.6-41.2 | 25.7-51.5 | 0.025-0.112 | 10.7-11.0 | 0.69-0.76 |
+| **BlackJAX RMH, 16 chains, random scan** | **14** | 17.3-19.2 | **32.8-33.5** | **0.037-0.039** | **10.9** | **0.75** |
+| BlackJAX RMH, 1 chain, random scan | 17 | 23.6 | 31.8 | 0.038 | 10.6 | 0.75 |
+| BlackJAX tempered SMC, random scan | 25 | 23-43 | 39-59 | 0.08-0.15 | 10.4-10.7 | 0.67-0.72 |
+| BlackJAX adaptive SMC, random scan | 28-30 | 47-55 | 61-65 | 0.17-0.25 | 9.3-10.0 | 0.58-0.65 |
+| BlackJAX RMH, 16 chains, joint proposal | 12-13 | 42-43 | 79-84 | 0.38-0.41 | 5.3-6.4 | 0.42-0.46 |
 
-**Read honestly:** on this system and this CPU, IMP's replica exchange wins.
-Every BlackJAX sampler stalls in the psi ~ 0.47 basin; REX's temperature
-ladder (up to 2.5) and large one-mover-at-a-time moves (4 A, 0.3 rad) carry it
-out to lower psi and better crosslink satisfaction. The posteriors are the same
-(checked term by term), so REX's models are also better under the BlackJAX
-target: this is a mixing gap in how the BlackJAX kernels are configured here,
-not a scoring difference. With IMP's own nuisance step sizes
-(`--nuisance-step-scale 1`) sigma matches REX (11.7 A) but psi does not move,
-so the missing ingredient is large, blocked structural moves and/or tempering
-the structure too, not the nuisance step.
+The RMH chains with random scan reproduce replica exchange's posterior
+(psi, sigma, crosslink satisfaction) on every seed; Arthur's HDBSCAN finds
+their best cluster at Total_Score 25.5 (C++ REX 36.1, IMP JAX REX 25.1). SMC
+is close but not there: with random scan, 200 mutation steps per temperature
+move each of the 16 blocks only ~12 times.
 
-What the on-device driver buys: 16 chains x 20000 steps cost 30 s against 25 s
-for one Python-loop chain of the same length -- ~13x the sampling throughput on
-the same CPU, before any GPU. Whether a GPU turns that into a win over REX is
-what `benchmark_gpu.py` measures; it has not been run on a GPU yet.
+### The full tutorial system (connectivity + excluded volume + crosslinks), 3 seeds
 
-Arthur's analysis (`out/cpu/<sampler>/analysis/`) agrees: HDBSCAN finds a
-good-scoring cluster at Total_Score 64 (XLs_sum 62) for REX, and at 86 for
-the RMH chains; the SMC and single-chain runs give only the noise cluster.
+| sampler | wall s / seed | best | median kept | psi | XLs satisfied |
+|---|---|---|---|---|---|
+| IMP REX, C++, annealing on (5000 frames) | 51-55 | **50-56** | 69-79 | 0.28-0.39 | **0.42-0.50** |
+| IMP REX, C++, annealing off (seed 1) | 57 | 41 | 61 | 0.19 | 0.54 |
+| IMP REX, IMP's JAX MC (1000 frames) | 75-102 | ~73-80 (+550 offset) | | 0.44-0.46 | 0.36-0.38 |
+| BlackJAX RMH chains, random scan | 40-62 | 66-75 | 84-86 | 0.45 | 0.37 |
+| BlackJAX SMC (both), random scan | 87-129 | 77-81 | 84-87 | 0.45-0.46 | 0.36-0.37 |
 
-## Next steps
+**Open question.** Here only IMP's C++ Monte Carlo leaves the psi ~ 0.45 basin.
+It does so as one discrete event (seed 1: around step 18k, psi 0.44 -> 0.08,
+crosslink score 80 -> 48) in all four of its runs, and without annealing too,
+so tempering is not why. The target is identical (frame-by-frame JAX - C++ gap
+constant to 1e-3), acceptance is comparable (BlackJAX 35-60 %, IMP's movers
+36-64 %), and IMP-matched step sizes did not change it. What is left is the
+kernel itself -- IMP moves uniform-in-ball and cycles movers in a fixed order;
+whether that, or something else, matters is the next experiment (start IMP's
+Monte Carlo from a stuck BlackJAX state, and BlackJAX from an escaped one).
 
-* Blocked, IMP-like proposals: alternate `rigid` / `beads` / `nuisances`
-  kernels (each still `blackjax.rmh`; a composition of MH kernels keeps the
-  target), with IMP-sized rigid-body steps.
-* Temper the whole posterior (or add a replica ladder over chains) rather than
-  the crosslink likelihood only.
-* Run `run_comparison.sh` and `benchmark_gpu.py` on the CUDA machine.
+### Single-chain cost and throughput (notebook system, CPU)
+
+| implementation | us / step |
+|---|---|
+| IMP C++ MC (one mover per step; OpenMP-threaded in this build) | 6.3 |
+| IMP's JAX MC, as PMI calls it (10 steps per call) | 317 (Arthur: 304-315) |
+| IMP's JAX MC, 1000 steps per call | 50 |
+| BlackJAX RMH, one `lax.scan` (fused) | 46 |
+| BlackJAX RMH, Python loop with a host sync per step | 3,758 |
+
+On-device chains peak at ~378k chain-steps/s (512 chains) against 158k
+steps/s for one C++ replica. Steps are not equal work (an IMP step moves one
+of 16 movers; a joint BlackJAX step moves all), and eight C++ replicas on
+eight cores would still be faster on this CPU -- as in Arthur's numbers, the
+case for JAX rests on the GPU, which still has to be measured.
