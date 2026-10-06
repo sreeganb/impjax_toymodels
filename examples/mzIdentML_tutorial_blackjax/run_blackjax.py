@@ -62,14 +62,16 @@ def build(args, split: bool):
     """Build the system from args.seed (fixing the shuffled start)."""
     IMP.random_number_generator.seed(args.seed)
     if split:
-        built, likelihood_sf, prior_sf, output_objects = pdh_system.build_split(data_dir=args.data_dir, fixed_psi=args.fixed_psi)
+        built, likelihood_sf, prior_sf, output_objects = pdh_system.build_split(
+            data_dir=args.data_dir, fixed_psi=args.fixed_psi, variant=args.variant)
         # The box only makes p0 proper: at lambda = 0 nothing ties E2 to the
         # fixed E3, so its position would be unbounded. It is not sampled from
         # (that would scatter the linker beads); the start is the built model,
         # relaxed on p0 for --prior-mcmc-steps.
         box = priors.without_sampler(priors.bounding_box(half_width=args.box_half_width))
         return built, likelihood_sf, priors.composite(priors.restraint_prior(prior_sf), box), output_objects
-    built, score_function, output_objects = pdh_system.build_system(data_dir=args.data_dir, fixed_psi=args.fixed_psi)
+    built, score_function, output_objects = pdh_system.build_system(
+        data_dir=args.data_dir, fixed_psi=args.fixed_psi, variant=args.variant)
     return built, score_function, None, output_objects
 
 
@@ -148,6 +150,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=1, help="starting-structure seed (as run_imp_rex.py)")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--data-dir", default=None, help="override Arthur's data folder")
+    parser.add_argument("--variant", choices=pdh_system.VARIANTS, default="tutorial",
+                        help="tutorial (modeling.py) or jax_notebook (Arthur's JAX benchmark)")
     parser.add_argument("--fixed-psi", type=float, default=None,
                         help="hold psi at this value instead of sampling it (not Arthur's setup)")
     # Proposal: every group moves at once (a joint proposal), unlike IMP's

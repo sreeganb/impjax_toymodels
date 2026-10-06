@@ -18,6 +18,32 @@ samplers **and** by Arthur's IMP replica-exchange protocol, then analysed by
 * **No JAX code, no CPU-vs-JAX benchmark, and no results** are in the folder.
   `modeling/.modeling.py.swp` is a stale vim swap file, not part of the tutorial.
 
+## Arthur's JAX benchmark (separate from the folder)
+
+His JAX numbers come from a Colab notebook, `imp_mzidentml_jax.ipynb`, and a
+report to Ben Webb (IMP nightly 20260921.develop.9bd20857cd, JAX 0.11.2,
+2x Xeon 4214R + RTX A4000). Three things to know before comparing:
+
+* **It benchmarks IMP's own sampler**, `ReplicaExchange(use_jax=True)` --
+  IMP.core.MonteCarlo compiled to JAX -- plus prototype patches outside IMP
+  ("fused step", compact arrays, vmapped chains, many replica-exchange ladders
+  on one GPU). No BlackJAX.
+* **It is a different system from the tutorial.** The notebook comments out the
+  connectivity and excluded-volume restraints and turns simulated annealing
+  off: crosslinks + PMI's psi/sigma priors only, same representation and DOFs.
+  That is why it reaches Total_Score ~27. Here it is
+  `pdh_system.build_system(variant="jax_notebook")` / `--variant jax_notebook`.
+* **Its units are IMP Monte Carlo steps**, each moving ONE of the ~15 movers
+  (SerialMover) and rescoring. A BlackJAX RMH step proposes every degree of
+  freedom at once. Steps/s is therefore not comparable across the two;
+  score evaluations/s (throughput) and score vs wall-clock time (convergence)
+  are.
+
+His IMP build already had JAX exports for LogWrapper, UniformPrior,
+JeffreysRestraint and NuisanceScoreState (upstream since 2026-08-15/20), so
+his JAX MC sampled the correct posterior; `impjax_toymodels.imp_jax_compat`
+is only needed on older IMPs and steps aside on newer ones.
+
 ## Files here
 
 | file | what it does |

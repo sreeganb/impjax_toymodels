@@ -61,9 +61,13 @@ ARTHUR_REX_SETTINGS = dict(
     monte_carlo_steps=10,
 )
 
+#: imp_mzidentml_jax.ipynb, Arthur's JAX benchmark, differs only in turning
+#: simulated annealing off (and in the restraints -- pdh_system's variant).
+NOTEBOOK_REX_SETTINGS = dict(ARTHUR_REX_SETTINGS, simulated_annealing=False)
+
 
 def run(seed: int, frames: int, output_dir: str, use_jax: bool = False,
-        data_dir: str = None) -> dict:
+        data_dir: str = None, variant: str = "tutorial") -> dict:
     """Build the system from `seed` and run one replica of Arthur's protocol.
 
     The seed fixes the shuffled starting structure (IMP's RNG, which
@@ -76,7 +80,7 @@ def run(seed: int, frames: int, output_dir: str, use_jax: bool = False,
         imp_jax_compat.install()
 
     IMP.random_number_generator.seed(seed)
-    built, _, output_objects = pdh_system.build_system(data_dir=data_dir)
+    built, _, output_objects = pdh_system.build_system(data_dir=data_dir, variant=variant)
     IMP.random_number_generator.seed(seed * 1000 + replica + 1)  # per-replica MC stream
 
     run_dir = os.path.join(output_dir, f"run_{seed}")
@@ -90,9 +94,10 @@ def run(seed: int, frames: int, output_dir: str, use_jax: bool = False,
         number_of_frames=frames,
         global_output_directory=os.path.join(run_dir, "output"),
         use_jax=use_jax,
-        **ARTHUR_REX_SETTINGS,
+        **(NOTEBOOK_REX_SETTINGS if variant == "jax_notebook" else ARTHUR_REX_SETTINGS),
     ).execute_macro()
     timing = {"sampler": "imp_rex_jax" if use_jax else "imp_rex", "seed": seed,
+              "variant": variant, "imp_version": IMP.get_module_version(),
               "replica": replica, "frames": frames,
               "wall_time": time.perf_counter() - wall, "cpu_time": time.process_time() - cpu}
     with open(os.path.join(run_dir, f"timing.{replica}.json"), "w") as handle:
@@ -109,8 +114,11 @@ def main(argv=None) -> int:
     parser.add_argument("--use-jax", action="store_true",
                         help="run IMP's own JAX Monte Carlo instead of C++")
     parser.add_argument("--data-dir", default=None, help="override Arthur's data folder")
+    parser.add_argument("--variant", choices=pdh_system.VARIANTS, default="tutorial",
+                        help="tutorial (modeling.py) or jax_notebook (his JAX benchmark)")
     args = parser.parse_args(argv)
-    timing = run(args.seed, args.frames, args.output_dir, args.use_jax, args.data_dir)
+    timing = run(args.seed, args.frames, args.output_dir, args.use_jax, args.data_dir,
+                 args.variant)
     print(json.dumps(timing))
     return 0
 
