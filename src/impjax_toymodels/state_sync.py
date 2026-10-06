@@ -25,6 +25,7 @@ downstream is ordinary immutable JAX.
 
 from typing import Callable, Tuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -103,15 +104,24 @@ def make_expansion_fn(layout: SystemLayout, template_xyz: np.ndarray) -> Callabl
 
 
 def capture_model(jax_interface) -> dict:
-    """Snapshot *every* array of `ji.get_jax_model()` as ordinary numpy copies.
+    """Snapshot *every* entry of `ji.get_jax_model()`, copied (not aliased).
 
     `capture_template` keeps only "xyz" and "r"; a score function whose
     restraints use other per-particle attributes (IMP.isd restraints read
     "nuisance") needs those arrays too, or `score_func` raises KeyError. The
     keys present are exactly the ones the score function's restraints
     declared, so capturing all of them is always sufficient.
+
+    Entries are copied leaf by leaf with `jax.tree_util.tree_map`, which keeps
+    their container type. Since IMP develop 6a5512b8b1 (2026-09-25) Float
+    attributes such as "nuisance" arrive as `IMP.jax._CompactArray` -- a
+    pytree holding only the particles that have the attribute plus a static
+    particle-index remap -- and it must stay one: IMP's restraints index it by
+    particle index through that remap. Older IMPs give plain numpy arrays,
+    for which this is just np.array(value).
     """
-    return {key: np.array(value) for key, value in jax_interface.get_jax_model().items()}
+    return {key: jax.tree_util.tree_map(np.array, value)
+            for key, value in jax_interface.get_jax_model().items()}
 
 
 def make_jax_model_fn(layout: SystemLayout, template_model: dict) -> Callable[[dict], dict]:
@@ -124,11 +134,15 @@ def make_jax_model_fn(layout: SystemLayout, template_model: dict) -> Callable[[d
     other array is the frozen template. JIT-traceable.
     """
     expand = make_expansion_fn(layout, template_model["xyz"])
-    frozen = {key: jnp.asarray(value) for key, value in template_model.items() if key != "xyz"}
+    frozen = {key: jax.tree_util.tree_map(jnp.asarray, value)
+              for key, value in template_model.items() if key != "xyz"}
     # A score function over, say, connectivity only reads no nuisances even
     # when the system samples some; then there is nothing to write.
     has_nuisance_array = nuisances.JAX_MODEL_KEY in frozen
-    nuisance_indexes = jnp.asarray(layout.nuisances.particle_indexes)
+    # Particle indexes stay numpy: a plain array accepts them in .at[], and an
+    # IMP.jax._CompactArray maps them through its numpy remap, which a JAX
+    # array would break under jit.
+    nuisance_indexes = np.asarray(layout.nuisances.particle_indexes)
 
     def jax_model(theta: dict) -> dict:
         model = dict(frozen)

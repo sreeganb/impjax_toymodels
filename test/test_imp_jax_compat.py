@@ -10,6 +10,8 @@ the UniformPrior and JeffreysRestraint PMI puts on those nuisances.
 
 import unittest
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 import IMP
@@ -94,9 +96,19 @@ class LogWrapperExportTests(unittest.TestCase):
         jax_interface = IMP.core.RestraintsScoringFunction([fixture.log_wrapper])._get_jax()
         jax_model = dict(jax_interface.get_jax_model())
         base = float(jax_interface.score_func(jax_model))
-        nuisance = np.array(jax_model["nuisance"], copy=True)
-        nuisance[int(fixture.psi.get_particle_index())] = 0.05
-        jax_model["nuisance"] = nuisance
+        # Since IMP develop 2026-09-25 this is an IMP.jax._CompactArray indexed
+        # by particle index through .at[]; before, a dense numpy array.
+        nuisance = jax_model["nuisance"]
+        psi_index = int(fixture.psi.get_particle_index())
+        if hasattr(nuisance, "remap"):
+            # Its data arrive as numpy; .at[] needs a JAX array (as the wrapper's
+            # state_sync.make_jax_model_fn does with tree_map(jnp.asarray, ...)).
+            nuisance = jax.tree_util.tree_map(jnp.asarray, nuisance)
+            jax_model["nuisance"] = nuisance.at[psi_index].set(0.05)
+        else:
+            nuisance = np.array(nuisance, copy=True)
+            nuisance[psi_index] = 0.05
+            jax_model["nuisance"] = nuisance
         self.assertNotAlmostEqual(float(jax_interface.score_func(jax_model)), base, places=3)
 
 
@@ -139,9 +151,13 @@ class NuisancePriorExportTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
-    def test_install_is_idempotent(self):
+    def test_install_is_idempotent_and_defers_to_imp(self):
         self.assertEqual(imp_jax_compat.install(), ())
-        self.assertIs(IMP.isd.LogWrapper._get_jax, imp_jax_compat._logwrapper_get_jax)
+        own = IMP.isd.LogWrapper.__dict__.get("_get_jax")
+        if own is not imp_jax_compat._logwrapper_get_jax:
+            # IMP ships its own export (develop since 2026-08-15): ours must not
+            # have replaced it, and the CPU comparisons above test IMP's.
+            self.assertIsNotNone(own)
 
 
 if __name__ == "__main__":
