@@ -105,7 +105,10 @@ def run_rmh(args) -> dict:
 def run_chains(args) -> dict:
     built, sf, _, outputs = build(args, split=False)
     template = os.path.join(args.output_dir, "rmh_chains", "run_{chain}", "output")
-    ids = [args.seed * 1000 + chain for chain in range(args.n_chains)]
+    # On a GPU, sample hundreds of chains but write only a few: every written
+    # frame goes through IMP on the CPU (RMF3 + a CPU-scored stat line).
+    n_written = args.n_chains if args.write_chains is None else min(args.write_chains, args.n_chains)
+    ids = [args.seed * 1000 + chain for chain in range(n_written)]
     timer = start_timing()
     # Sample first, write afterwards: time only the sampling itself.
     result = wrapper_impjax.run_rmh_chains(
@@ -117,9 +120,13 @@ def run_chains(args) -> dict:
     for chain, run_id in enumerate(ids):
         wrapper_impjax.write_chain(template.format(chain=run_id), result, chain, context,
                                    built, outputs)
+    steady = result.block_seconds[1:] if len(result.block_seconds) > 1 else result.block_seconds
     return {"directories": [os.path.dirname(template.format(chain=i)) for i in ids],
             "elapsed": elapsed, "acceptance": float(result.acceptance_rate.mean()),
-            "best_log_prob": float(result.log_probs.max())}
+            "best_log_prob": float(result.log_probs.max()),
+            "chains_sampled": args.n_chains, "chains_written": n_written,
+            "block_seconds": result.block_seconds.tolist(),
+            "steady_chain_steps_per_s": float(args.n_chains * args.block_size / steady.mean())}
 
 
 def run_smc(args, sampler: str) -> dict:
@@ -172,6 +179,9 @@ def main(argv=None) -> int:
     parser.add_argument("--thin", type=int, default=100)
     parser.add_argument("--n-chains", type=int, default=16)
     parser.add_argument("--block-size", type=int, default=2000)
+    parser.add_argument("--write-chains", type=int, default=None,
+                        help="write only the first N chains (default: all); the rest are "
+                             "sampled and counted in the throughput but not written")
     # SMC.
     parser.add_argument("--n-particles", type=int, default=256)
     parser.add_argument("--n-temperature-steps", type=int, default=50)

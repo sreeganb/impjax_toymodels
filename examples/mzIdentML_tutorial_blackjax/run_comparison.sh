@@ -7,7 +7,7 @@
 #
 #   ./run_comparison.sh out/cpu "1 2 3"            # this machine's JAX device
 #   VARIANT=jax_notebook ./run_comparison.sh out/notebook "1 2 3"   # Arthur's JAX benchmark system
-#   JAX_PLATFORMS=cuda ./run_comparison.sh out/gpu "1 2 3"
+#   JAX_PLATFORMS=cuda CHAINS=1024 WRITE_CHAINS=16 PARTICLES=1024 ./run_comparison.sh out/gpu "1 2 3"
 #
 # Budgets are set so a laptop CPU finishes in about an hour; the same
 # settings on a GPU give the like-for-like comparison. Override any of them
@@ -30,18 +30,37 @@ VARIANT=${VARIANT:-tutorial}
 # IMP's own JAX Monte Carlo (ReplicaExchange(use_jax=True)) as an extra baseline.
 IMP_JAX=${IMP_JAX:-1}
 REX_JAX_FRAMES=${REX_JAX_FRAMES:-$REX_FRAMES}
+# Set RUN_IMP=0 to skip both replica-exchange baselines (e.g. when re-running
+# only the BlackJAX side against IMP runs already in $OUT).
+RUN_IMP=${RUN_IMP:-1}
+# BlackJAX proposal. random_scan moves one rigid body / bead / nuisance per
+# step with IMP-sized steps (PMI's max_rb_rot 0.3, max_rb_trans 4, bead 4,
+# IMP's nuisance steps) -- what lets the chains reach the low-psi state IMP's
+# Monte Carlo finds. PROPOSAL=joint with small sigmas is the old behaviour.
+PROPOSAL=${PROPOSAL:-random_scan}
+SIGMA_ROT=${SIGMA_ROT:-0.3}
+SIGMA_TRANS=${SIGMA_TRANS:-4.0}
+SIGMA_BEAD=${SIGMA_BEAD:-4.0}
+NUIS_SCALE=${NUIS_SCALE:-1.0}
+# On a GPU sample many chains but write only a few (every written frame is
+# scored by IMP on the CPU); empty = write all.
+WRITE_CHAINS=${WRITE_CHAINS:-}
+WRITE_ARGS=${WRITE_CHAINS:+--write-chains $WRITE_CHAINS}
+PROPOSAL_ARGS="--proposal-scheme $PROPOSAL --sigma-rotation $SIGMA_ROT --sigma-translation $SIGMA_TRANS --sigma-bead $SIGMA_BEAD --nuisance-step-scale $NUIS_SCALE"
 
 mkdir -p "$OUT"
 for seed in $SEEDS; do
   echo "=== seed $seed ==="
+  if [ "$RUN_IMP" = 1 ]; then
   $PY "$HERE/run_imp_rex.py" --seed "$seed" --frames "$REX_FRAMES" --variant "$VARIANT" \
       --output-dir "$OUT/imp_rex" > "$OUT/imp_rex_seed$seed.log" 2>&1
-  if [ "$IMP_JAX" = 1 ]; then
+  fi
+  if [ "$RUN_IMP" = 1 ] && [ "$IMP_JAX" = 1 ]; then
     $PY "$HERE/run_imp_rex.py" --seed "$seed" --frames "$REX_JAX_FRAMES" --variant "$VARIANT" \
         --use-jax --output-dir "$OUT/imp_rex_jax" > "$OUT/imp_rex_jax_seed$seed.log" 2>&1
   fi
   $PY "$HERE/run_blackjax.py" --seed "$seed" --output-dir "$OUT" --quiet --variant "$VARIANT" \
-      --samplers rmh_chains smc_adaptive smc_tempered \
+      --samplers rmh_chains smc_adaptive smc_tempered $PROPOSAL_ARGS $WRITE_ARGS \
       --n-chains "$CHAINS" --n-steps "$RMH_STEPS" \
       --n-particles "$PARTICLES" --n-mcmc-steps "$MCMC_STEPS" --target-ess 0.7 \
       --prior-mcmc-steps "$PRIOR_STEPS" --n-temperature-steps "$TEMPERED_STEPS" \
@@ -51,11 +70,13 @@ done
 # on-device driver buys.
 first_seed=${SEEDS%% *}
 $PY "$HERE/run_blackjax.py" --seed "$first_seed" --output-dir "$OUT" --quiet --variant "$VARIANT" \
-    --samplers rmh --n-steps "$RMH_STEPS" > "$OUT/rmh_seed$first_seed.log" 2>&1
+    --samplers rmh --n-steps "$RMH_STEPS" $PROPOSAL_ARGS > "$OUT/rmh_seed$first_seed.log" 2>&1
 
 for sampler in imp_rex imp_rex_jax rmh_chains smc_adaptive smc_tempered rmh; do
   [ -d "$OUT/$sampler" ] || continue
-  $PY "$HERE/analysis/run_analysis_trajectories.py" "$OUT/$sampler" \
+  CLUSTER_ON="EV_sum XLs_sum"
+  [ "$VARIANT" = jax_notebook ] && CLUSTER_ON="XLs_sum"   # no excluded volume there
+  $PY "$HERE/analysis/run_analysis_trajectories.py" "$OUT/$sampler" --cluster-on $CLUSTER_ON \
       > "$OUT/analysis_$sampler.log" 2>&1 || echo "analysis of $sampler failed; see $OUT/analysis_$sampler.log"
 done
 echo "done: $OUT"
