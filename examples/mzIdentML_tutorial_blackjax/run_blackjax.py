@@ -46,7 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import pdh_system  # noqa: E402
-from impjax_toymodels import elapsed_timing, priors, start_timing, wrapper_impjax  # noqa: E402
+from impjax_toymodels import elapsed_timing, priors, smc_particles, start_timing, wrapper_impjax  # noqa: E402
 
 SAMPLERS = ("rmh", "rmh_chains", "smc_tempered", "smc_adaptive")
 
@@ -146,6 +146,7 @@ def run_smc(args, sampler: str) -> dict:
         population_rmf_path=os.path.join(directory, "output", "rmfs", "0.rmf3"),
         population_pmi_stat_path=os.path.join(directory, "output", "stat.0.out"),
         output_objects=outputs, log_path=os.path.join(directory, "run.log"),
+        score_batch_size=args.score_batch_size,
         verbose=not args.quiet, **proposal_kwargs(args))
     return {"directories": [directory], "elapsed": elapsed_timing(timer),
             "temperature_steps": len(lambdas) - 1, "best_log_prob": float(best_scores[-1])}
@@ -162,33 +163,39 @@ def main(argv=None) -> int:
                         help="tutorial (modeling.py) or jax_notebook (Arthur's JAX benchmark)")
     parser.add_argument("--fixed-psi", type=float, default=None,
                         help="hold psi at this value instead of sampling it (not Arthur's setup)")
-    # Proposal: every group moves at once (a joint proposal), unlike IMP's
-    # SerialMover, which moves one mover per step -- hence smaller steps than
-    # IMP's max_rb_trans=4 / max_rb_rot=0.3.
+    # Proposal: default to random_scan with IMP-matched step scales (1 of the 16
+    # blocks moved per proposal, matching IMP's SerialMover). Use --proposal-scheme
+    # joint with smaller sigmas if moving all 56 parameters simultaneously.
     parser.add_argument("--mode", default="all")
-    parser.add_argument("--proposal-scheme", choices=("joint", "random_scan"), default="joint",
-                        help="joint: every DOF per step; random_scan: one rigid body, bead or "
-                             "nuisance per step, IMP-style (use IMP-sized sigmas with it)")
-    parser.add_argument("--sigma-rotation", type=float, default=0.02)
-    parser.add_argument("--sigma-translation", type=float, default=0.3)
-    parser.add_argument("--sigma-bead", type=float, default=0.3)
-    parser.add_argument("--nuisance-step-scale", type=float, default=0.1,
+    parser.add_argument("--proposal-scheme", choices=("joint", "random_scan"), default="random_scan",
+                        help="random_scan (default): one rigid body, bead or nuisance per step, "
+                             "IMP-style; joint: every DOF per step")
+    parser.add_argument("--sigma-rotation", "--rot-sigma", dest="sigma_rotation",
+                        type=float, default=0.2)
+    parser.add_argument("--sigma-translation", "--trans-sigma", dest="sigma_translation",
+                        type=float, default=2.0)
+    parser.add_argument("--sigma-bead", "--bead-sigma", dest="sigma_bead",
+                        type=float, default=4.0)
+    parser.add_argument("--nuisance-step-scale", type=float, default=1.0,
                         help="times IMP's own nuisance steps (0.5 for sigma, 0.1 for psi)")
     # RMH.
-    parser.add_argument("--n-steps", type=int, default=20000)
-    parser.add_argument("--thin", type=int, default=100)
+    parser.add_argument("--n-steps", type=int, default=32000)
+    parser.add_argument("--thin", type=int, default=160)
     parser.add_argument("--n-chains", type=int, default=16)
-    parser.add_argument("--block-size", type=int, default=2000)
+    parser.add_argument("--block-size", type=int, default=3200)
     parser.add_argument("--write-chains", type=int, default=None,
                         help="write only the first N chains (default: all); the rest are "
                              "sampled and counted in the throughput but not written")
-    # SMC.
+    # SMC: 160 random_scan steps = 10 full sweeps of the 16 blocks per temperature step.
     parser.add_argument("--n-particles", type=int, default=256)
     parser.add_argument("--n-temperature-steps", type=int, default=50)
-    parser.add_argument("--n-mcmc-steps", type=int, default=50)
-    parser.add_argument("--target-ess", type=float, default=0.5)
-    parser.add_argument("--prior-mcmc-steps", type=int, default=4000,
+    parser.add_argument("--n-mcmc-steps", type=int, default=160)
+    parser.add_argument("--target-ess", type=float, default=0.7)
+    parser.add_argument("--prior-mcmc-steps", type=int, default=1600,
                         help="RMH steps relaxing the initial population on p0 (all particles at once)")
+    parser.add_argument("--score-batch-size", type=int,
+                        default=smc_particles.DEFAULT_SCORE_BATCH_SIZE,
+                        help="batch size when scoring SMC particle populations on device")
     parser.add_argument("--box-half-width", type=float, default=150.0,
                         help="SMC prior's bounding box (A), centred on the built E2")
     parser.add_argument("--quiet", action="store_true")

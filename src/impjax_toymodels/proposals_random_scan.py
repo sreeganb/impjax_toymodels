@@ -50,6 +50,65 @@ def block_counts(layout: SystemLayout, mode: str = "all"):
     return n_rigid, n_beads, n_nuisances
 
 
+#: Order of the per-block-type log step-scale vector a scaled proposal takes.
+SCALE_GROUPS = ("rotation", "translation", "bead", "nuisance")
+
+
+def build_scaled_random_scan(
+    layout: SystemLayout,
+    sigma_rotation: float,
+    sigma_translation: float,
+    sigma_bead: float,
+    mode: str = "all",
+    nuisance_step_scale: float = 1.0,
+):
+    """The random-scan proposal with its step sizes scaled at call time.
+
+    Returns `proposal(key, theta, log_scales)`, where `log_scales` has one
+    entry per SCALE_GROUPS entry and multiplies that group's base step by
+    exp(log_scales[i]). This is what lets an SMC sampler tune the inner
+    kernel per particle (blackjax.smc.inner_kernel_tuning / pretuning): the
+    scales are held fixed for a whole mutation sweep, so each step is still a
+    symmetric proposal and plain Metropolis stays exact.
+    """
+    mask = mode_mask(mode)
+    n_rigid, n_beads, n_nuisances = block_counts(layout, mode)
+    n_blocks = n_rigid + n_beads + n_nuisances
+    if n_blocks == 0:
+        raise ValueError(f"mode {mode!r} leaves nothing to move in this system")
+    nuisance_steps = nuisance_step_scale * jnp.asarray(layout.nuisances.step_sizes)
+
+    def proposal(key: jax.Array, theta: dict, log_scales: jnp.ndarray) -> dict:
+        scales = jnp.exp(log_scales)
+        key_pick, key_rot, key_trans, key_bead, key_nuis = jax.random.split(key, 5)
+        block = jax.random.randint(key_pick, (), 0, n_blocks)
+        proposed = dict(theta)
+
+        if n_rigid:
+            picked = (jnp.arange(layout.n_rigid_bodies) == block)[:, None]
+            if mask.rotate_rigid:
+                rotated = rotation_step(key_rot, theta["quaternions"], sigma_rotation * scales[0])
+                proposed["quaternions"] = jnp.where(picked, rotated, theta["quaternions"])
+            if mask.translate_rigid:
+                moved = translation_step(key_trans, theta["translations"],
+                                         sigma_translation * scales[1])
+                proposed["translations"] = jnp.where(picked, moved, theta["translations"])
+
+        if n_beads:
+            picked = (jnp.arange(layout.n_beads) + n_rigid == block)[:, None]
+            moved = translation_step(key_bead, theta["bead_coords"], sigma_bead * scales[2])
+            proposed["bead_coords"] = jnp.where(picked, moved, theta["bead_coords"])
+
+        if n_nuisances and "nuisances" in theta:
+            picked = jnp.arange(layout.n_nuisances) + n_rigid + n_beads == block
+            moved = nuisances.step(key_nuis, theta["nuisances"], nuisance_steps * scales[3])
+            proposed["nuisances"] = jnp.where(picked, moved, theta["nuisances"])
+
+        return proposed
+
+    return proposal
+
+
 def build_random_scan(
     layout: SystemLayout,
     sigma_rotation: float,
@@ -65,37 +124,11 @@ def build_random_scan(
     picked rigid body, `mode` still decides whether rotation, translation or
     both move.
     """
-    mask = mode_mask(mode)
-    n_rigid, n_beads, n_nuisances = block_counts(layout, mode)
-    n_blocks = n_rigid + n_beads + n_nuisances
-    if n_blocks == 0:
-        raise ValueError(f"mode {mode!r} leaves nothing to move in this system")
-    nuisance_steps = nuisance_step_scale * jnp.asarray(layout.nuisances.step_sizes)
+    scaled = build_scaled_random_scan(layout, sigma_rotation, sigma_translation, sigma_bead,
+                                      mode, nuisance_step_scale)
+    unit = jnp.zeros(len(SCALE_GROUPS))
 
     def proposal(key: jax.Array, theta: dict) -> dict:
-        key_pick, key_rot, key_trans, key_bead, key_nuis = jax.random.split(key, 5)
-        block = jax.random.randint(key_pick, (), 0, n_blocks)
-        proposed = dict(theta)
-
-        if n_rigid:
-            picked = (jnp.arange(layout.n_rigid_bodies) == block)[:, None]
-            if mask.rotate_rigid:
-                rotated = rotation_step(key_rot, theta["quaternions"], sigma_rotation)
-                proposed["quaternions"] = jnp.where(picked, rotated, theta["quaternions"])
-            if mask.translate_rigid:
-                moved = translation_step(key_trans, theta["translations"], sigma_translation)
-                proposed["translations"] = jnp.where(picked, moved, theta["translations"])
-
-        if n_beads:
-            picked = (jnp.arange(layout.n_beads) + n_rigid == block)[:, None]
-            moved = translation_step(key_bead, theta["bead_coords"], sigma_bead)
-            proposed["bead_coords"] = jnp.where(picked, moved, theta["bead_coords"])
-
-        if n_nuisances and "nuisances" in theta:
-            picked = jnp.arange(layout.n_nuisances) + n_rigid + n_beads == block
-            moved = nuisances.step(key_nuis, theta["nuisances"], nuisance_steps)
-            proposed["nuisances"] = jnp.where(picked, moved, theta["nuisances"])
-
-        return proposed
+        return scaled(key, theta, unit)
 
     return proposal

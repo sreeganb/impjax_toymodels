@@ -56,6 +56,9 @@ is only needed on older IMPs and steps aside on newer ones.
 | `run_comparison.sh` | every sampler, every seed, serially, then Arthur's analysis on each |
 | `compare_samplers.py` | summary table + figures across samplers, from the stat files |
 | `benchmark_gpu.py` | throughput vs batch size / number of chains, GPU utilization and memory |
+| `doc/blackjax_samplers_imp.tex` / `.pdf` | 15-slide Beamer deck + 6 figures on BlackJAX samplers, gradient failure modes & fixes, frustrated benchmarks, and wrapper architecture |
+| `doc/biological_frustrated_examples.md` | Pure-IMP specifications for 4 biological frustrated toy models (flagship: Parallel vs. Anti-Parallel Coiled-Coil 3-Helix Bundle) |
+| `AGENT_HANDOFF.md` | Up-to-date agent handoff summary (synced with repo-root `../../HANDOFF.md`) |
 
 Inputs are read from `../mzIdentML_tutorial/data` (not copied), so both
 examples model the same data.

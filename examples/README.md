@@ -17,7 +17,33 @@ examples/
     benchmark_pipeline.py / benchmark_report.py
   kcoil_ecoil_system.py     system module: the coiled-coil dimer
   rigid_body_docking/       system module + data: 1AVX trypsin/inhibitor
+  coiled_coil_polarity/     helix-in-groove polarity; every wrapper sampler + RMF3 checks
+  lj38_beads/               LJ38 double funnel: IMP MC/REX, GPU JAX-REX, BlackJAX SMC
+  frustrated_ambiguous_beads/  twin funnel + stoichiometry: same samplers
+  mzIdentML_tutorial_blackjax/ PDH E2/E3 (Arthur's tutorial) + sampler race
 ```
+
+### RMF3 output from every sampler
+
+Every sampler writes RMF3 through `impjax_toymodels.gpu_io.TrajectoryWriter`,
+with a CSV of (step, log_prob) beside each file.
+`impjax_toymodels.rmf_verify.verify_rmf` reads an RMF3 back, re-scores every
+frame with CPU IMP and compares against that CSV, so "the file shows the
+models the sampler scored" is checked rather than assumed.
+`test/test_rmf_all_samplers.py` runs every sampler at tiny sizes and checks
+each file it writes:
+
+| sampler | where | RMF3 written |
+|---|---|---|
+| rmh, rmh_chains, smc fixed/tempered/adaptive | `wrapper_impjax` (`coiled_coil_polarity/run_samplers.py`) | trajectory; per-chain `rmfs/0.rmf3`; SMC anneal trace + final population |
+| smc_rmh, smc_mala, smc_hmc, smc_wastefree, chains | `lj38_beads/`, `frustrated_ambiguous_beads/` `run_blackjax_samplers.py` | `<sampler>_anneal.rmf3`, `<sampler>_final.rmf3` |
+| GPU JAX-REX (reversible / DEO) | `*/run_jax_rex.py` | `cold_traj.rmf3`, `best_models.rmf3` |
+| race: chains, smc_vanilla/adaptive/tuned/pretuned/wastefree | `mzIdentML_tutorial_blackjax/sampler_race/race_blackjax.py --rmf` | `<stem>_best.rmf3`, `<stem>_final.rmf3` |
+| IMP MC / REX (C++ and `use_jax`) | `run_imp_*.py` | PMI's own `rmfs/<replica>.rmf3` |
+
+RMF3 does not store nuisances (psi, sigma): to re-score a frame of a system
+that samples them, restore them from the CSV first (`verify_rmf(...,
+before_score=...)`).
 
 Unlike `src/impjax_toymodels/`, code here is not held to the package's
 200-300 line/file budget -- it exists to show particular systems going

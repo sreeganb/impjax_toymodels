@@ -354,6 +354,7 @@ def run_smc_sampling(
     pmi_stat_path: Optional[str] = None,
     population_pmi_stat_path: Optional[str] = None,
     prior_mcmc_steps: int = 0,
+    score_batch_size: Optional[int] = smc_particles.DEFAULT_SCORE_BATCH_SIZE,
 ) -> Tuple[List[dict], List[float], np.ndarray]:
     """Run SMC over a BuiltSystem -- the SMC counterpart to run_sampling, same
     end-to-end contract (build, sample, optionally write RMF3/stat/log/debug
@@ -472,6 +473,7 @@ def run_smc_sampling(
             n_temperature_steps=n_temperature_steps,
             schedule=schedule,
             n_mcmc_steps=n_mcmc_steps,
+            score_batch_size=score_batch_size,
             verbose=verbose,
         )
     elif variant == "tempered":
@@ -480,6 +482,7 @@ def run_smc_sampling(
             n_temperature_steps=n_temperature_steps,
             schedule=schedule,
             n_mcmc_steps=n_mcmc_steps,
+            score_batch_size=score_batch_size,
             verbose=verbose,
         )
     else:
@@ -488,6 +491,7 @@ def run_smc_sampling(
             target_ess=target_ess,
             max_steps=max_steps,
             n_mcmc_steps=n_mcmc_steps,
+            score_batch_size=score_batch_size,
             verbose=verbose,
         )
 
@@ -518,7 +522,8 @@ def run_smc_sampling(
     if population_rmf_path is not None:
         write_population(population_rmf_path, state.particles, context, built_system,
                          pmi_stat=_open_pmi_stat(population_pmi_stat_path, output_objects,
-                                                 built_system, population_rmf_path))
+                                                 built_system, population_rmf_path),
+                         score_batch_size=score_batch_size)
 
     run_logger.info(
         "run_smc_sampling finished: variant=%s, %d temperature steps, best log-post=%.2f%s",
@@ -622,7 +627,8 @@ def _open_pmi_stat(pmi_stat_path, output_objects, built_system, rmf_path, extra_
 
 
 def write_population(rmf_path: str, particles, context: WrapperContext, built_system,
-                     pmi_stat=None) -> None:
+                     pmi_stat=None,
+                     score_batch_size: Optional[int] = smc_particles.DEFAULT_SCORE_BATCH_SIZE) -> None:
     """Write every particle of a (final) SMC population as one RMF3 frame each.
 
     The whole population is scored in one batched device call and pulled to
@@ -631,7 +637,9 @@ def write_population(rmf_path: str, particles, context: WrapperContext, built_sy
     boundary the trajectory writers use. Frames are written in particle
     order; the stat file beside the RMF3 records each one's log-posterior.
     """
-    scores = np.asarray(smc_particles.batched_scorer(context.log_prob_fn)(particles))
+    scores = np.asarray(
+        smc_particles.batched_scorer(context.log_prob_fn, batch_size=score_batch_size)(particles)
+    )
     host_particles = jax.tree_util.tree_map(np.asarray, particles)
     thetas = [smc_particles.select_particle(host_particles, index)
               for index in range(smc_particles.particle_count(host_particles))]

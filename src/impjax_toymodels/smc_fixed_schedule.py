@@ -32,7 +32,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .smc_base_sampler import SCHEDULE_REGISTRY
-from .smc_particles import best_particle_selector, particle_count
+from .smc_particles import DEFAULT_SCORE_BATCH_SIZE, best_particle_selector, particle_count
 from .timing import elapsed_timing, start_timing
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ def run_fixed_schedule_smc(
     schedule: str = DEFAULT_SCHEDULE,
     n_mcmc_steps: int = DEFAULT_N_MCMC_STEPS,
     resampling_fn: Callable = resampling.systematic,
-    score_batch_size: int = 16,
+    score_batch_size: int = DEFAULT_SCORE_BATCH_SIZE,
     verbose: bool = True,
 ) -> Tuple[object, List[dict], List[float], np.ndarray]:
     """Run base (fixed-schedule) SMC over a batched pytree particle population.

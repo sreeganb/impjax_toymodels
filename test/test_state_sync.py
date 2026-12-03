@@ -8,10 +8,12 @@ by comparing against IMP's own `evaluate()` on the same configuration.
 
 import unittest
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
-from impjax_toymodels import dof_layout, state_sync
-from toy_fixture import build_toy_system
+from impjax_toymodels import dof_layout, smc_particles, state_sync
+from toy_fixture import build_split_toy_system, build_toy_system
 
 import IMP
 import IMP.algebra
@@ -97,6 +99,53 @@ class StateSyncTests(unittest.TestCase):
         perturbed_score = float(self.ji.score_func({"xyz": np.array(expand_perturbed(theta)), "r": r}))
 
         self.assertAlmostEqual(baseline, perturbed_score, places=6)
+
+    def test_vectorized_expansion_supports_vmap_and_grad_across_multiple_rigid_bodies(self):
+        built, sf, _ = build_split_toy_system()
+        layout = dof_layout.build(built)
+        self.assertGreaterEqual(layout.n_rigid_bodies, 2)
+        ji = sf._get_jax()
+        template_xyz, r = state_sync.capture_template(ji)
+        expand = state_sync.make_expansion_fn(layout, template_xyz)
+
+        theta0 = state_sync.extract(built, layout)
+        rng = np.random.default_rng(7)
+        batch = []
+        expected_scores = []
+        for _ in range(5):
+            trial = dict(theta0)
+            trial["translations"] = theta0["translations"] + rng.normal(0.0, 3.0, theta0["translations"].shape)
+            trial["bead_coords"] = theta0["bead_coords"] + rng.normal(0.0, 2.0, theta0["bead_coords"].shape)
+            q = theta0["quaternions"] + rng.normal(0.0, 0.1, theta0["quaternions"].shape)
+            trial["quaternions"] = q / np.linalg.norm(q, axis=-1, keepdims=True)
+            batch.append(trial)
+            state_sync.apply(trial, layout, built)
+            expected_scores.append(sf.evaluate(False))
+
+        batched_theta = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *batch)
+        score_one = lambda th: ji.score_func({"xyz": expand(th), "r": r})
+        jax_scores = np.asarray(jax.jit(jax.vmap(score_one))(batched_theta))
+        np.testing.assert_allclose(jax_scores, np.asarray(expected_scores), rtol=1e-4, atol=1e-3)
+
+        grads = jax.jit(jax.grad(score_one))(jax.tree_util.tree_map(jnp.asarray, batch[0]))
+        self.assertEqual(grads["quaternions"].shape, theta0["quaternions"].shape)
+        self.assertEqual(grads["translations"].shape, theta0["translations"].shape)
+        self.assertTrue(np.all(np.isfinite(np.asarray(grads["translations"]))))
+
+    def test_batched_scorer_default_and_unbatched_modes_agree(self):
+        self.assertEqual(smc_particles.DEFAULT_SCORE_BATCH_SIZE, 512)
+        fn = lambda th: -jnp.sum(th["translations"] ** 2) - jnp.sum(th["bead_coords"] ** 2)
+        theta0 = state_sync.extract(self.built, self.layout)
+        particles = jax.tree_util.tree_map(
+            lambda x: jnp.asarray(np.broadcast_to(x, (20,) + x.shape).copy())
+            + jnp.arange(20, dtype=jnp.float32).reshape((20,) + (1,) * x.ndim),
+            theta0,
+        )
+        scores_default = np.asarray(smc_particles.batched_scorer(fn)(particles))
+        scores_unbatched = np.asarray(smc_particles.batched_scorer(fn, batch_size=None)(particles))
+        scores_chunked = np.asarray(smc_particles.batched_scorer(fn, batch_size=4)(particles))
+        np.testing.assert_allclose(scores_default, scores_unbatched, rtol=1e-6)
+        np.testing.assert_allclose(scores_default, scores_chunked, rtol=1e-6)
 
 
 if __name__ == "__main__":

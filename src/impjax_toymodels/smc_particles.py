@@ -27,8 +27,10 @@ from .priors import Prior
 logger = logging.getLogger(__name__)
 
 # Default chunk size when scoring a population; bounds peak device memory at
-# O(batch_size) evaluations of the (potentially large) expansion + score.
-DEFAULT_SCORE_BATCH_SIZE = 16
+# O(batch_size) evaluations of the expansion + score while avoiding small-chunk
+# dispatch overhead now that IMP fuses multi-restraint kernels. Pass None to
+# vmap the entire particle population in a single call.
+DEFAULT_SCORE_BATCH_SIZE = 512
 
 
 def particle_count(particles) -> int:
@@ -42,21 +44,21 @@ def select_particle(particles, index: int):
 
 
 def batched_scorer(
-    fn: Callable[[dict], jnp.ndarray], batch_size: int = DEFAULT_SCORE_BATCH_SIZE
+    fn: Callable[[dict], jnp.ndarray], batch_size: Optional[int] = DEFAULT_SCORE_BATCH_SIZE
 ) -> Callable:
     """Apply `fn` (single particle -> scalar) across a batched pytree in chunks.
 
     Equivalent to `jax.vmap(fn)(particles)` but evaluates at most
-    `batch_size` particles at a time, so peak memory is O(batch_size) rather
-    than O(n_particles). This is the pytree-native counterpart of
-    smc_base_sampler.batched_vmap, which indexes `inputs.shape[0]` directly
-    and therefore only works on a flat array.
+    `batch_size` particles at a time (or all at once when `batch_size` is None),
+    so peak memory is O(batch_size) rather than O(n_particles). This is the
+    pytree-native counterpart of smc_base_sampler.batched_vmap, which indexes
+    `inputs.shape[0]` directly and therefore only works on a flat array.
     """
     score_chunk = jax.jit(lambda chunk: jax.vmap(fn)(chunk))
 
     def scored(particles) -> jnp.ndarray:
         n = particle_count(particles)
-        if n <= batch_size:
+        if batch_size is None or n <= batch_size:
             return score_chunk(particles)
         results = []
         for start in range(0, n, batch_size):
@@ -72,7 +74,7 @@ def batched_scorer(
 
 def best_particle_selector(
     log_prob_fn: Callable[[dict], jnp.ndarray],
-    batch_size: int = DEFAULT_SCORE_BATCH_SIZE,
+    batch_size: Optional[int] = DEFAULT_SCORE_BATCH_SIZE,
 ) -> Callable[[dict], Tuple[dict, float]]:
     """Build `particles -> (best particle, its log-posterior)`.
 

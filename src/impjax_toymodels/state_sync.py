@@ -74,30 +74,48 @@ def capture_template(jax_interface) -> Tuple[np.ndarray, np.ndarray]:
 def make_expansion_fn(layout: SystemLayout, template_xyz: np.ndarray) -> Callable[[dict], jnp.ndarray]:
     """Build Phi: reduced state theta -> full (N, 3) per-particle xyz array.
 
-    The returned function closes over the layout's (fixed) member indexes
-    and local coordinates and the frozen template, so it takes only `theta`
-    and is safe to call under `jax.jit`/`jax.grad`.
+    The returned function closes over the layout's (fixed) member indexes,
+    local coordinates, and rigid-body ownership ids and the frozen template,
+    so it takes only `theta` and is safe to call under `jax.jit`/`jax.grad`.
+    All rigid bodies are rotated and scattered in one vectorized operation
+    rather than a Python loop over rigid bodies.
     """
     base = jnp.asarray(template_xyz)
-    member_indexes = [jnp.asarray(rb.member_particle_indexes) for rb in layout.rigid_bodies]
-    local_coords = [jnp.asarray(rb.local_coordinates) for rb in layout.rigid_bodies]
+    if layout.n_rigid_bodies:
+        all_member_indexes = jnp.asarray(
+            np.concatenate([rb.member_particle_indexes for rb in layout.rigid_bodies]).astype(np.int32)
+        )
+        all_local_coords = jnp.asarray(
+            np.concatenate([rb.local_coordinates for rb in layout.rigid_bodies], axis=0)
+        )
+        body_ids = jnp.asarray(
+            np.concatenate([
+                np.full(len(rb.member_particle_indexes), k, dtype=np.int32)
+                for k, rb in enumerate(layout.rigid_bodies)
+            ])
+        )
+    else:
+        all_member_indexes = jnp.zeros((0,), dtype=jnp.int32)
+        all_local_coords = jnp.zeros((0, 3), dtype=base.dtype)
+        body_ids = jnp.zeros((0,), dtype=jnp.int32)
     bead_indexes = jnp.asarray(layout.bead_particle_indexes)
 
     def _rotate(q: jnp.ndarray, v: jnp.ndarray) -> jnp.ndarray:
-        """Active rotation of v (n, 3) by unit quaternion q = (w, x, y, z)."""
-        w, qv = q[0], q[1:4]
+        """Active rotation of v (..., 3) by unit quaternion(s) q (..., 4) = (w, x, y, z)."""
+        w, qv = q[..., :1], q[..., 1:4]
         uv = jnp.cross(qv, v)
         uuv = jnp.cross(qv, uv)
         return v + 2.0 * (w * uv + uuv)
 
     def expand(theta: dict) -> jnp.ndarray:
         xyz = base
-        for k in range(layout.n_rigid_bodies):
-            q_k = theta["quaternions"][k]
-            t_k = theta["translations"][k]
-            global_k = _rotate(q_k, local_coords[k]) + t_k
-            xyz = xyz.at[member_indexes[k]].set(global_k)
-        xyz = xyz.at[bead_indexes].set(theta["bead_coords"])
+        if all_member_indexes.size:
+            q_members = theta["quaternions"][body_ids]
+            t_members = theta["translations"][body_ids]
+            global_members = _rotate(q_members, all_local_coords) + t_members
+            xyz = xyz.at[all_member_indexes].set(global_members)
+        if bead_indexes.size:
+            xyz = xyz.at[bead_indexes].set(theta["bead_coords"])
         return xyz
 
     return expand
@@ -175,7 +193,12 @@ def apply(theta: dict, layout: SystemLayout, built_system) -> None:
 
     beads = np.asarray(theta["bead_coords"])
     for m, particle in enumerate(layout.bead_particles):
-        IMP.core.XYZ(particle).set_coordinates(IMP.algebra.Vector3D(*beads[m].tolist()))
+        coord = IMP.algebra.Vector3D(*beads[m].tolist())
+        IMP.core.XYZ(particle).set_coordinates(coord)
+        if IMP.core.NonRigidMember.get_is_setup(particle):
+            rb = IMP.core.RigidMember(particle).get_rigid_body()
+            local = rb.get_reference_frame().get_local_coordinates(coord)
+            IMP.core.NonRigidMember(particle).set_internal_coordinates(local)
 
     if layout.n_nuisances and "nuisances" in theta:
         nuisances.apply(theta["nuisances"], layout.nuisances)

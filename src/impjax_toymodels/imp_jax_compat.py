@@ -41,7 +41,7 @@ import IMP.isd
 logger = logging.getLogger(__name__)
 
 
-def _logwrapper_get_jax(self):
+def _logwrapper_get_jax(self, space=None):
     """JAX export for IMP.isd.LogWrapper: -sum_i log(p_i) over its children.
 
     Each child's own JAX export returns its probability p_i (CrossLinkMSRestraint
@@ -51,7 +51,11 @@ def _logwrapper_get_jax(self):
     import jax.numpy as jnp
     from IMP._jax_util import JAXRestraintInfo
 
-    children = [r.get_derived_object()._get_jax() for r in self.restraints]
+    children = [
+        (r.get_derived_object()._get_jax(space) if space is not None
+         else r.get_derived_object()._get_jax())
+        for r in self.restraints
+    ]
     child_funcs = [child.score_func for child in children]
     keys = frozenset(key for child in children for key in child._keys)
 
@@ -122,7 +126,7 @@ def _verify_uniform_prior(restraint, k: float, lower: float, upper: float) -> No
         scale.set_scale(original)
 
 
-def _uniform_prior_get_jax(self):
+def _uniform_prior_get_jax(self, space=None):
     """JAX export for IMP.isd.UniformPrior: harmonic walls outside [lower, upper]."""
     import jax.numpy as jnp
 
@@ -137,7 +141,7 @@ def _uniform_prior_get_jax(self):
     return self._wrap_jax(score_func, keys=[IMP.isd.Scale.get_scale_key()])
 
 
-def _jeffreys_get_jax(self):
+def _jeffreys_get_jax(self, space=None):
     """JAX export for IMP.isd.JeffreysRestraint: score = log(x), i.e. p(x) ~ 1/x."""
     import jax.numpy as jnp
 

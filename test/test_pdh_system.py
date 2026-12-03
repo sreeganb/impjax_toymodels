@@ -26,7 +26,8 @@ if EXAMPLE_DIR not in sys.path:
 
 import crosslinks  # noqa: E402
 import pdh_system  # noqa: E402
-from impjax_toymodels import state_sync, wrapper_impjax  # noqa: E402
+import run_blackjax  # noqa: E402
+from impjax_toymodels import smc_particles, state_sync, wrapper_impjax  # noqa: E402
 
 DATA = os.path.join(pdh_system.DATA_DIR, "data")
 HAVE_DATA = os.path.exists(os.path.join(DATA, crosslinks.CACHE_FILENAME))
@@ -93,6 +94,33 @@ class PdhSystemTests(unittest.TestCase):
                                full_sf.evaluate(False), places=6)
         self.assertEqual([r.get_name() for r in likelihood_sf.get_restraints()],
                          ["CrossLinkingMassSpectrometryRestraint_Data"])
+
+    def test_run_blackjax_defaults_match_imp_move_budget(self):
+        """run_blackjax.py defaults to random_scan with IMP-sized step scales and
+        multi-sweep MCMC budgets per SMC step."""
+        import argparse
+        # Parse with only --output-dir required
+        parser_check = []
+        orig_run_chains = run_blackjax.run_chains
+        try:
+            run_blackjax.run_chains = lambda args: (
+                parser_check.append(args) or {
+                    "directories": [],
+                    "elapsed": type("E", (), {"wall_time": 0.0, "cpu_time": 0.0})(),
+                    "best_log_prob": 0.0,
+                }
+            )
+            run_blackjax.main(["--output-dir", "/tmp/unused_pdh_test", "--quiet"])
+        finally:
+            run_blackjax.run_chains = orig_run_chains
+        args = parser_check[0]
+        self.assertEqual(args.proposal_scheme, "random_scan")
+        self.assertAlmostEqual(args.sigma_rotation, 0.2)
+        self.assertAlmostEqual(args.sigma_translation, 2.0)
+        self.assertAlmostEqual(args.sigma_bead, 4.0)
+        self.assertAlmostEqual(args.nuisance_step_scale, 1.0)
+        self.assertEqual(args.n_mcmc_steps, 160)
+        self.assertEqual(args.score_batch_size, smc_particles.DEFAULT_SCORE_BATCH_SIZE)
 
 
 if __name__ == "__main__":

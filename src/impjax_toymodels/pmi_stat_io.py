@@ -32,10 +32,27 @@ import logging
 from typing import Dict, Sequence
 
 import IMP
-import IMP.pmi.io
 import IMP.pmi.output
+import IMP.pmi.tools
 
 logger = logging.getLogger(__name__)
+
+
+class _TotalScoreOutput:
+    """PMI output object reporting the CPU score of the model's restraint set.
+
+    IMP develop (since commit 12c1526a5b) changed `IMP.pmi.io.TotalScoreOutput`
+    to take an internal `_TotalScoreObject` with a `.score` attribute instead
+    of an `IMP.Model`. Evaluating `IMP.pmi.tools.get_restraint_set(model)`
+    directly keeps `PmiStatWriter` compatible across both older and newer IMP.
+    """
+
+    def __init__(self, model):
+        self.model = model
+
+    def get_output(self) -> Dict[str, str]:
+        restraint_set = IMP.pmi.tools.get_restraint_set(self.model)
+        return {"Total_Score": str(restraint_set.evaluate(False))}
 
 
 class _SamplerInfo:
@@ -88,7 +105,7 @@ class PmiStatWriter:
         fields = ("BlackJAX_LogPosterior",) + tuple(f for f in extra_fields if f != "BlackJAX_LogPosterior")
         self._info = _SamplerInfo(fields)
         self._output = IMP.pmi.output.Output()
-        objects = list(output_objects) + [IMP.pmi.io.TotalScoreOutput(model), self._info]
+        objects = list(output_objects) + [_TotalScoreOutput(model), self._info]
         self._output.init_stat2(stat_path, objects, extralabels=["rmf_file", "rmf_frame_index"])
         logger.info("Opened PMI stat file %s (%d output objects)", stat_path, len(objects))
 
